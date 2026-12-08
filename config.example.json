@@ -20,7 +20,8 @@
   "include_system_folders": false,
   "scan_recycle_bin": false,
   "follow_symlinks": false,
-  "partial_hash_bytes": 4194304,
+  "partial_hash_bytes": 1048576,
+  "full_hash_chunk_bytes": 4194304,
   "hash_progress_bytes": 16777216,
   "hash_commit_every_files": 500,
   "hash_algorithm": "sha256",
@@ -29,10 +30,16 @@
   "skip_files_above_mb": 0,
   "progress_stall_seconds": 45,
   "heartbeat_seconds": 5,
+  "parallel_drive_hashing": true,
+  "hash_threads_per_drive": 1,
+  "prevent_sleep_during_scan": true,
+  "max_skip_events": 5000,
+  "large_scan_warning_gb": 500,
+  "min_output_free_mb": 256,
   "large_file_threshold_mb": 500,
   "old_file_days": 365,
   "report_max_rows_per_sheet": 200000,
-  "commit_every_files": 500,
+  "commit_every_files": 250,
   "media_only_extensions": [
     ".jpg",
     ".jpeg",
@@ -70,9 +77,6 @@
   "excluded_folder_names": [
     "System Volume Information",
     "$Recycle.Bin",
-    "pagefile.sys",
-    "hiberfil.sys",
-    "swapfile.sys",
     ".git",
     "Recovery",
     "Windows",
@@ -123,6 +127,5 @@
     "\\AppData\\Roaming\\Adobe\\Common\\Media Cache\\",
     "\\AppData\\Local\\Microsoft\\Windows\\Explorer\\",
     "\\AppData\\Local\\Microsoft\\Windows\\Caches\\"
-  ],
-  "excluded_path_patterns": []
+  ]
 }

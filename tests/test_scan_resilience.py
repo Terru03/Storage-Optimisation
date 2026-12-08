@@ -3,12 +3,19 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from storage_optimiser.cache import StorageCache
 from storage_optimiser.reports import export_csv_report
 from storage_optimiser.scan_control import read_json, scan_status, write_json
-from storage_optimiser.scanner import StorageScanner, full_hash_file, partial_hash_file, path_for_io
+from storage_optimiser.scanner import (
+    FILE_ATTRIBUTE_OFFLINE,
+    StorageScanner,
+    full_hash_file,
+    partial_hash_file,
+    path_for_io,
+)
 
 
 def scanner_config(temp_dir: Path) -> dict:
@@ -49,7 +56,13 @@ class ScanResilienceTests(unittest.TestCase):
             try:
                 scanner = StorageScanner(config, cache)
 
-                def partial_hash_with_failure(path: str, size: int, chunk_size: int, algorithm: str = "sha256") -> str:
+                def partial_hash_with_failure(
+                    path: str,
+                    size: int,
+                    chunk_size: int,
+                    algorithm: str = "sha256",
+                    stop_callback=None,
+                ) -> str:
                     if path.endswith("bad.bin"):
                         raise PermissionError("locked for test")
                     return partial_hash_file(path, size, chunk_size, algorithm)
@@ -77,7 +90,13 @@ class ScanResilienceTests(unittest.TestCase):
             try:
                 scanner = StorageScanner(config, cache)
 
-                def partial_hash_with_missing(path: str, size: int, chunk_size: int, algorithm: str = "sha256") -> str:
+                def partial_hash_with_missing(
+                    path: str,
+                    size: int,
+                    chunk_size: int,
+                    algorithm: str = "sha256",
+                    stop_callback=None,
+                ) -> str:
                     if path.endswith("vanished.bin"):
                         raise FileNotFoundError("file disappeared for test")
                     return partial_hash_file(path, size, chunk_size, algorithm)
@@ -119,7 +138,7 @@ class ScanResilienceTests(unittest.TestCase):
                 result = StorageScanner(config, cache).scan("full", roots=[str(root)])
                 scan = cache.scan_row(result["scan_id"])
                 self.assertTrue(result["stopped"])
-                self.assertEqual(scan["status"], "stopped_by_user")
+                self.assertEqual(scan["status"], "cancelled")
             finally:
                 cache.close()
 
@@ -230,6 +249,136 @@ class ScanResilienceTests(unittest.TestCase):
             )
             self.assertTrue(digest)
             self.assertGreaterEqual(checks, 8)
+
+    def test_partial_hash_checks_stop_between_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "large.bin"
+            path.write_bytes(b"x" * 8192)
+            checks = 0
+
+            def check_stop() -> None:
+                nonlocal checks
+                checks += 1
+
+            digest = partial_hash_file(str(path), path.stat().st_size, 1024, stop_callback=check_stop)
+            self.assertTrue(digest)
+            self.assertEqual(checks, 3)
+
+    def test_permission_denied_folder_is_logged_and_other_files_continue(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            data = root / "data"
+            blocked = data / "blocked"
+            blocked.mkdir(parents=True)
+            (blocked / "hidden.bin").write_bytes(b"hidden")
+            (data / "visible.bin").write_bytes(b"visible")
+            config = scanner_config(root)
+            cache = StorageCache(root / "cache.sqlite3")
+            original_scandir = __import__("os").scandir
+
+            def denied_scandir(path):
+                if str(path).replace("\\\\?\\", "").rstrip("\\/") == str(blocked).rstrip("\\/"):
+                    raise PermissionError("denied for test")
+                return original_scandir(path)
+
+            try:
+                with patch("storage_optimiser.scanner.os.scandir", side_effect=denied_scandir):
+                    result = StorageScanner(config, cache).scan("full", roots=[str(data)])
+                errors = cache.error_rows(result["scan_id"])
+            finally:
+                cache.close()
+
+        self.assertEqual(result["files_scanned"], 1)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(errors[-1]["error_type"], "PermissionError")
+        self.assertEqual(errors[-1]["phase"], "discovering")
+
+    def test_offline_placeholder_has_clear_skip_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            cache = StorageCache(root / "cache.sqlite3")
+            try:
+                scanner = StorageScanner(scanner_config(root), cache)
+                reason = scanner.skip_file_reason(
+                    SimpleNamespace(name="cloud.bin", path=str(root / "cloud.bin")),
+                    SimpleNamespace(st_file_attributes=FILE_ATTRIBUTE_OFFLINE, st_size=100),
+                )
+            finally:
+                cache.close()
+
+        self.assertEqual(reason, "Offline cloud placeholder")
+
+    def test_skip_event_cap_keeps_scan_log_small(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            data = root / "data"
+            data.mkdir()
+            for index in range(5):
+                (data / f"skip-{index}.txt").write_text("x", encoding="utf-8")
+            config = scanner_config(root)
+            config["max_skip_events"] = 2
+            cache = StorageCache(root / "cache.sqlite3")
+            try:
+                result = StorageScanner(config, cache).scan("media_only", roots=[str(data)])
+                row = cache.scan_row(result["scan_id"])
+                events = cache.error_rows(result["scan_id"])
+            finally:
+                cache.close()
+
+        self.assertEqual(row["status"], "complete")
+        self.assertEqual(row["files_skipped"], 5)
+        self.assertEqual(row["skip_events_suppressed"], 3)
+        self.assertEqual(len(events), 2)
+
+    def test_file_changed_after_index_is_omitted_instead_of_using_stale_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            data = root / "data"
+            data.mkdir()
+            first = data / "a.bin"
+            second = data / "b.bin"
+            first.write_bytes(b"same content")
+            second.write_bytes(b"same content")
+            config = scanner_config(root)
+            cache = StorageCache(root / "cache.sqlite3")
+            original_partial = partial_hash_file
+            changed = False
+
+            def change_other_file(
+                path: str,
+                size: int,
+                chunk_size: int,
+                algorithm: str = "sha256",
+                stop_callback=None,
+            ) -> str:
+                nonlocal changed
+                if not changed:
+                    changed = True
+                    old_mtime = second.stat().st_mtime_ns
+                    second.write_bytes(b"new! content")
+                    __import__("os").utime(
+                        second,
+                        ns=(old_mtime + 10_000_000, old_mtime + 10_000_000),
+                    )
+                return original_partial(
+                    path,
+                    size,
+                    chunk_size,
+                    algorithm=algorithm,
+                    stop_callback=stop_callback,
+                )
+
+            try:
+                with patch("storage_optimiser.scanner.partial_hash_file", side_effect=change_other_file):
+                    result = StorageScanner(config, cache).scan("full", roots=[str(data)])
+                rows = cache.file_rows(result["scan_id"])
+                errors = cache.error_rows(result["scan_id"])
+            finally:
+                cache.close()
+
+        self.assertEqual(result["duplicate_groups"], 0)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(errors[-1]["error_type"], "FileChangedDuringScan")
 
 
 if __name__ == "__main__":

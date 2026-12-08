@@ -65,6 +65,7 @@ class StorageCache:
                 modified_at TEXT NOT NULL,
                 partial_hash TEXT,
                 full_hash TEXT,
+                hash_algorithm TEXT NOT NULL DEFAULT 'sha256',
                 hardlink_key TEXT,
                 hardlink_count INTEGER DEFAULT 1,
                 last_seen_scan_id INTEGER NOT NULL,
@@ -96,15 +97,53 @@ class StorageCache:
                 scan_id INTEGER NOT NULL,
                 path TEXT NOT NULL,
                 phase TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT 'error',
                 error_type TEXT NOT NULL,
                 error_message TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS scan_files (
+                last_seen_scan_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                drive TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                extension TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                modified_at TEXT NOT NULL,
+                partial_hash TEXT,
+                full_hash TEXT,
+                hash_algorithm TEXT NOT NULL DEFAULT 'sha256',
+                hardlink_key TEXT,
+                hardlink_count INTEGER DEFAULT 1,
+                scan_date TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(last_seen_scan_id, path)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_size
+                ON scan_files(last_seen_scan_id, size);
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_partial
+                ON scan_files(last_seen_scan_id, size, partial_hash);
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_full
+                ON scan_files(last_seen_scan_id, full_hash);
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_drive
+                ON scan_files(last_seen_scan_id, drive);
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_extension
+                ON scan_files(last_seen_scan_id, extension);
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_modified
+                ON scan_files(last_seen_scan_id, modified_at);
+            CREATE INDEX IF NOT EXISTS idx_scan_files_scan_folder
+                ON scan_files(last_seen_scan_id, folder);
             """
         ))
+        self.ensure_column("files", "hash_algorithm", "TEXT DEFAULT 'sha256'")
         self.ensure_column("files", "hardlink_key", "TEXT")
         self.ensure_column("files", "hardlink_count", "INTEGER DEFAULT 1")
         self.ensure_column("scan_errors", "phase", "TEXT DEFAULT ''")
+        self.ensure_column("scan_errors", "severity", "TEXT DEFAULT 'error'")
         for column, column_type in {
             "files_discovered": "INTEGER DEFAULT 0",
             "files_skipped": "INTEGER DEFAULT 0",
@@ -119,8 +158,31 @@ class StorageCache:
             "duration_seconds": "REAL DEFAULT 0",
             "avg_files_per_second": "REAL DEFAULT 0",
             "avg_megabytes_per_second": "REAL DEFAULT 0",
+            "skip_events_suppressed": "INTEGER DEFAULT 0",
+            "updated_at": "TEXT DEFAULT ''",
+            "phase": "TEXT DEFAULT ''",
+            "source_state_start": "TEXT DEFAULT '{}'",
+            "source_state_end": "TEXT DEFAULT '{}'",
+            "resumed_from_scan_id": "INTEGER",
+            "recovery_note": "TEXT DEFAULT ''",
         }.items():
             self.ensure_column("scans", column, column_type)
+        scan_file_count = self._execute("SELECT COUNT(*) AS count FROM scan_files").fetchone()
+        if not scan_file_count or int(scan_file_count["count"] or 0) == 0:
+            self._execute(
+                """
+                INSERT OR IGNORE INTO scan_files(
+                    last_seen_scan_id, path, folder, drive, filename, extension, size,
+                    mtime_ns, modified_at, partial_hash, full_hash, hash_algorithm,
+                    hardlink_key, hardlink_count, scan_date, updated_at
+                )
+                SELECT last_seen_scan_id, path, folder, drive, filename, extension, size,
+                       mtime_ns, modified_at, partial_hash, full_hash,
+                       COALESCE(hash_algorithm, 'sha256'), hardlink_key, hardlink_count,
+                       scan_date, updated_at
+                FROM files
+                """
+            )
         self._commit()
 
     def _run_with_retry(self, operation):
@@ -155,24 +217,54 @@ class StorageCache:
     def now_text() -> str:
         return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
-    def start_scan(self, mode: str, roots: list[str]) -> int:
+    def start_scan(
+        self,
+        mode: str,
+        roots: list[str],
+        source_state: dict[str, Any] | None = None,
+        resumed_from_scan_id: int | None = None,
+        recovery_note: str = "",
+    ) -> int:
         now = self.now_text()
         cur = self._execute(
             """
-            INSERT INTO scans(mode, root_paths, started_at, status)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO scans(
+                mode, root_paths, started_at, status, updated_at, phase,
+                source_state_start, resumed_from_scan_id, recovery_note
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (mode, json.dumps(roots), now, "running"),
+            (
+                mode,
+                json.dumps(roots),
+                now,
+                "running",
+                now,
+                "discovering",
+                json.dumps(source_state or {}, sort_keys=True),
+                resumed_from_scan_id,
+                recovery_note,
+            ),
         )
         self._commit()
         return int(cur.lastrowid)
 
-    def finish_scan(self, scan_id: int, stats: dict[str, Any], status: str = "complete") -> None:
+    def finish_scan(
+        self,
+        scan_id: int,
+        stats: dict[str, Any],
+        status: str = "complete",
+        source_state: dict[str, Any] | None = None,
+    ) -> None:
+        now = self.now_text()
         self._execute(
             """
             UPDATE scans
             SET completed_at = ?,
                 status = ?,
+                updated_at = ?,
+                phase = ?,
+                source_state_end = ?,
                 files_scanned = ?,
                 bytes_scanned = ?,
                 duplicate_groups = ?,
@@ -192,12 +284,16 @@ class StorageCache:
                 largest_skipped_size = ?,
                 duration_seconds = ?,
                 avg_files_per_second = ?,
-                avg_megabytes_per_second = ?
+                avg_megabytes_per_second = ?,
+                skip_events_suppressed = ?
             WHERE id = ?
             """,
             (
-                self.now_text(),
+                now,
                 status,
+                now,
+                status,
+                json.dumps(source_state or {}, sort_keys=True),
                 int(stats.get("files_scanned", 0)),
                 int(stats.get("bytes_scanned", 0)),
                 int(stats.get("duplicate_groups", 0)),
@@ -218,19 +314,88 @@ class StorageCache:
                 float(stats.get("duration_seconds", 0)),
                 float(stats.get("avg_files_per_second", 0)),
                 float(stats.get("avg_megabytes_per_second", 0)),
+                int(stats.get("skip_events_suppressed", 0)),
                 scan_id,
             ),
         )
         self._commit()
 
-    def cached_hashes(self, path: str, size: int, mtime_ns: int) -> tuple[str | None, str | None]:
+    def mark_scan_status(self, scan_id: int, status: str, note: str = "", phase: str | None = None) -> None:
+        now = self.now_text()
+        self._execute(
+            """
+            UPDATE scans
+            SET status = ?, phase = ?, updated_at = ?, completed_at = COALESCE(completed_at, ?),
+                recovery_note = CASE WHEN ? = '' THEN recovery_note ELSE ? END
+            WHERE id = ?
+            """,
+            (status, phase or status, now, now, note, note[:1000], scan_id),
+        )
+        self._commit()
+
+    def update_scan_progress(self, scan_id: int, phase: str, stats: dict[str, Any]) -> None:
+        self._execute(
+            """
+            UPDATE scans
+            SET phase = ?, updated_at = ?, files_scanned = ?, bytes_scanned = ?,
+                errors = ?, files_discovered = ?, files_skipped = ?, files_hashed = ?,
+                partial_hash_candidates = ?, full_hash_candidates = ?, cache_hits = ?,
+                last_error_path = ?, last_error_phase = ?, last_error_message = ?,
+                skip_events_suppressed = ?
+            WHERE id = ?
+            """,
+            (
+                phase,
+                self.now_text(),
+                int(stats.get("files_scanned", 0)),
+                int(stats.get("bytes_scanned", 0)),
+                int(stats.get("errors", 0)),
+                int(stats.get("files_discovered", 0)),
+                int(stats.get("files_skipped", 0)),
+                int(stats.get("files_hashed", 0)),
+                int(stats.get("partial_hash_candidates", 0)),
+                int(stats.get("full_hash_candidates", 0)),
+                int(stats.get("cache_hits", 0)),
+                str(stats.get("last_error_path", "")),
+                str(stats.get("last_error_phase", "")),
+                str(stats.get("last_error_message", ""))[:1000],
+                int(stats.get("skip_events_suppressed", 0)),
+                scan_id,
+            ),
+        )
+        self._commit()
+
+    def find_recoverable_scan(self, mode: str, roots: list[str]) -> dict[str, Any] | None:
+        row = self._execute(
+            """
+            SELECT *
+            FROM scans
+            WHERE mode = ? AND root_paths = ?
+              AND status IN (
+                  'interrupted', 'cancelled', 'stopped_by_user', 'failed', 'stale',
+                  'complete_with_errors'
+              )
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (mode, json.dumps(roots)),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def cached_hashes(
+        self,
+        path: str,
+        size: int,
+        mtime_ns: int,
+        hash_algorithm: str = "sha256",
+    ) -> tuple[str | None, str | None]:
         row = self._execute(
             """
             SELECT partial_hash, full_hash
             FROM files
-            WHERE path = ? AND size = ? AND mtime_ns = ?
+            WHERE path = ? AND size = ? AND mtime_ns = ? AND hash_algorithm = ?
             """,
-            (path, size, mtime_ns),
+            (path, size, mtime_ns, hash_algorithm),
         ).fetchone()
         if row is None:
             return None, None
@@ -242,10 +407,10 @@ class StorageCache:
             """
             INSERT INTO files(
                 path, folder, drive, filename, extension, size, mtime_ns, modified_at,
-                partial_hash, full_hash, hardlink_key, hardlink_count,
+                partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count,
                 last_seen_scan_id, scan_date, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 folder = excluded.folder,
                 drive = excluded.drive,
@@ -256,6 +421,7 @@ class StorageCache:
                 modified_at = excluded.modified_at,
                 partial_hash = excluded.partial_hash,
                 full_hash = excluded.full_hash,
+                hash_algorithm = excluded.hash_algorithm,
                 hardlink_key = excluded.hardlink_key,
                 hardlink_count = excluded.hardlink_count,
                 last_seen_scan_id = excluded.last_seen_scan_id,
@@ -273,9 +439,53 @@ class StorageCache:
                 record.modified_at,
                 record.partial_hash,
                 record.full_hash,
+                record.hash_algorithm,
                 record.hardlink_key,
                 int(record.hardlink_count),
                 scan_id,
+                now,
+                now,
+            ),
+        )
+        self._execute(
+            """
+            INSERT INTO scan_files(
+                last_seen_scan_id, path, folder, drive, filename, extension, size,
+                mtime_ns, modified_at, partial_hash, full_hash, hash_algorithm,
+                hardlink_key, hardlink_count, scan_date, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(last_seen_scan_id, path) DO UPDATE SET
+                folder = excluded.folder,
+                drive = excluded.drive,
+                filename = excluded.filename,
+                extension = excluded.extension,
+                size = excluded.size,
+                mtime_ns = excluded.mtime_ns,
+                modified_at = excluded.modified_at,
+                partial_hash = excluded.partial_hash,
+                full_hash = excluded.full_hash,
+                hash_algorithm = excluded.hash_algorithm,
+                hardlink_key = excluded.hardlink_key,
+                hardlink_count = excluded.hardlink_count,
+                scan_date = excluded.scan_date,
+                updated_at = excluded.updated_at
+            """,
+            (
+                scan_id,
+                record.path,
+                record.folder,
+                record.drive,
+                record.filename,
+                record.extension,
+                int(record.size),
+                int(record.mtime_ns),
+                record.modified_at,
+                record.partial_hash,
+                record.full_hash,
+                record.hash_algorithm,
+                record.hardlink_key,
+                int(record.hardlink_count),
                 now,
                 now,
             ),
@@ -286,6 +496,7 @@ class StorageCache:
 
     def update_hashes(
         self,
+        scan_id: int,
         path: str,
         partial_hash: str | None = None,
         full_hash: str | None = None,
@@ -300,6 +511,46 @@ class StorageCache:
             """,
             (partial_hash, full_hash, self.now_text(), path),
         )
+        self._execute(
+            """
+            UPDATE scan_files
+            SET partial_hash = COALESCE(?, partial_hash),
+                full_hash = COALESCE(?, full_hash),
+                updated_at = ?
+            WHERE last_seen_scan_id = ? AND path = ?
+            """,
+            (partial_hash, full_hash, self.now_text(), scan_id, path),
+        )
+
+    def update_hardlink(
+        self,
+        scan_id: int,
+        path: str,
+        hardlink_key: str | None,
+        hardlink_count: int,
+    ) -> None:
+        self._execute(
+            """
+            UPDATE files
+            SET hardlink_key = ?, hardlink_count = ?, updated_at = ?
+            WHERE path = ?
+            """,
+            (hardlink_key, int(hardlink_count), self.now_text(), path),
+        )
+        self._execute(
+            """
+            UPDATE scan_files
+            SET hardlink_key = ?, hardlink_count = ?, updated_at = ?
+            WHERE last_seen_scan_id = ? AND path = ?
+            """,
+            (hardlink_key, int(hardlink_count), self.now_text(), scan_id, path),
+        )
+
+    def remove_scan_file(self, scan_id: int, path: str) -> None:
+        self._execute(
+            "DELETE FROM scan_files WHERE last_seen_scan_id = ? AND path = ?",
+            (scan_id, path),
+        )
 
     def add_error(
         self,
@@ -308,20 +559,21 @@ class StorageCache:
         error_type: str,
         message: str,
         phase: str = "",
+        severity: str = "error",
     ) -> None:
         self._execute(
             """
-            INSERT INTO scan_errors(scan_id, path, phase, error_type, error_message, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO scan_errors(scan_id, path, phase, severity, error_type, error_message, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (scan_id, path, phase, error_type, message[:1000], self.now_text()),
+            (scan_id, path, phase, severity, error_type, message[:1000], self.now_text()),
         )
 
     def candidate_sizes(self, scan_id: int) -> list[int]:
         rows = self.conn.execute(
             """
             SELECT size
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
             GROUP BY size
             HAVING COUNT(*) > 1
@@ -337,7 +589,7 @@ class StorageCache:
             SELECT COUNT(*) AS count
             FROM (
                 SELECT size
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ?
                 GROUP BY size
                 HAVING COUNT(*) > 1
@@ -354,7 +606,7 @@ class StorageCache:
                 rows = self._execute(
                     """
                     SELECT size
-                    FROM files
+                    FROM scan_files
                     WHERE last_seen_scan_id = ?
                     GROUP BY size
                     HAVING COUNT(*) > 1
@@ -367,7 +619,7 @@ class StorageCache:
                 rows = self._execute(
                     """
                     SELECT size
-                    FROM files
+                    FROM scan_files
                     WHERE last_seen_scan_id = ? AND size < ?
                     GROUP BY size
                     HAVING COUNT(*) > 1
@@ -386,10 +638,10 @@ class StorageCache:
         row = self._execute(
             """
             SELECT COUNT(*) AS count
-            FROM files f
+            FROM scan_files f
             JOIN (
                 SELECT size
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ?
                 GROUP BY size
                 HAVING COUNT(*) > 1
@@ -413,7 +665,7 @@ class StorageCache:
             rows = self._execute(
                 """
                 SELECT partial_hash
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ?
                   AND size = ?
                   AND partial_hash IS NOT NULL
@@ -435,10 +687,10 @@ class StorageCache:
         row = self._execute(
             """
             SELECT COUNT(*) AS count
-            FROM files f
+            FROM scan_files f
             JOIN (
                 SELECT size, partial_hash
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ? AND partial_hash IS NOT NULL
                 GROUP BY size, partial_hash
                 HAVING COUNT(*) > 1
@@ -449,6 +701,29 @@ class StorageCache:
             (scan_id, scan_id),
         ).fetchone()
         return int(row["count"] if row else 0)
+
+    def full_hash_work(self, scan_id: int) -> tuple[int, int]:
+        """Files that need a full content check, and bytes still to read for them."""
+        row = self._execute(
+            """
+            SELECT COUNT(*) AS files,
+                   COALESCE(SUM(CASE WHEN f.full_hash IS NULL THEN f.size ELSE 0 END), 0) AS bytes_todo
+            FROM scan_files f
+            JOIN (
+                SELECT size, partial_hash
+                FROM scan_files
+                WHERE last_seen_scan_id = ? AND partial_hash IS NOT NULL
+                GROUP BY size, partial_hash
+                HAVING COUNT(*) > 1
+            ) candidates
+              ON candidates.size = f.size AND candidates.partial_hash = f.partial_hash
+            WHERE f.last_seen_scan_id = ?
+            """,
+            (scan_id, scan_id),
+        ).fetchone()
+        if not row:
+            return 0, 0
+        return int(row["files"] or 0), int(row["bytes_todo"] or 0)
 
     def iter_files_for_partial_hash(
         self,
@@ -469,8 +744,8 @@ class StorageCache:
             rows = self._execute(
                 f"""
                 SELECT path, folder, drive, filename, extension, size, mtime_ns, modified_at,
-                       partial_hash, full_hash, hardlink_key, hardlink_count
-                FROM files
+                       partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count
+                FROM scan_files
                 WHERE {where} AND path > ?
                 ORDER BY path
                 LIMIT ?
@@ -492,6 +767,7 @@ class StorageCache:
                     modified_at=row["modified_at"],
                     partial_hash=row["partial_hash"],
                     full_hash=row["full_hash"],
+                    hash_algorithm=str(row["hash_algorithm"] or "sha256"),
                     hardlink_key=row["hardlink_key"],
                     hardlink_count=int(row["hardlink_count"] or 1),
                 )
@@ -500,8 +776,8 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT path, folder, drive, filename, extension, size, mtime_ns, modified_at,
-                   partial_hash, full_hash, hardlink_key, hardlink_count
-            FROM files
+                   partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count
+            FROM scan_files
             WHERE last_seen_scan_id = ? AND size = ?
             ORDER BY path
             """,
@@ -519,6 +795,7 @@ class StorageCache:
                 modified_at=row["modified_at"],
                 partial_hash=row["partial_hash"],
                 full_hash=row["full_hash"],
+                hash_algorithm=str(row["hash_algorithm"] or "sha256"),
                 hardlink_key=row["hardlink_key"],
                 hardlink_count=int(row["hardlink_count"] or 1),
             )
@@ -533,12 +810,21 @@ class StorageCache:
                    COALESCE(SUM(file_count * size), 0) AS duplicate_involved_bytes,
                    COALESCE(MAX(file_count * size), 0) AS biggest_duplicate_group_bytes
             FROM (
-                SELECT size, COUNT(*) AS file_count
-                FROM files
+                SELECT size,
+                       COUNT(DISTINCT CASE
+                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                           THEN drive || ':' || hardlink_key
+                           ELSE path
+                       END) AS file_count
+                FROM scan_files
                 WHERE last_seen_scan_id = ?
                   AND full_hash IS NOT NULL
                 GROUP BY full_hash, size
-                HAVING COUNT(*) > 1
+                HAVING COUNT(DISTINCT CASE
+                    WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                    THEN drive || ':' || hardlink_key
+                    ELSE path
+                END) > 1
             )
             """,
             (scan_id,),
@@ -555,10 +841,19 @@ class StorageCache:
             """
             SELECT id
             FROM scans
-            WHERE status IN ('complete', 'complete_with_errors', 'stopped_by_user', 'failed')
+            WHERE status IN (
+                'complete', 'complete_with_errors', 'cancelled', 'stopped_by_user',
+                'failed', 'interrupted', 'stale'
+            )
             ORDER BY id DESC
             LIMIT 1
             """
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def latest_running_scan_id(self) -> int | None:
+        row = self._execute(
+            "SELECT id FROM scans WHERE status = 'running' ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return int(row["id"]) if row else None
 
@@ -574,7 +869,7 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT *
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
             ORDER BY size DESC, path
             """,
@@ -588,7 +883,7 @@ class StorageCache:
             rows = self._execute(
                 """
                 SELECT *
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ? AND path > ?
                 ORDER BY path
                 LIMIT ?
@@ -632,7 +927,7 @@ class StorageCache:
         rows = self.conn.execute(
             f"""
             SELECT *
-            FROM files
+            FROM scan_files
             WHERE {where}
             ORDER BY {order_by}
             LIMIT ? OFFSET ?
@@ -644,7 +939,7 @@ class StorageCache:
     def file_rows_count(self, scan_id: int, filters: dict[str, Any] | None = None) -> int:
         where, params = self._file_where(scan_id, filters or {})
         row = self.conn.execute(
-            f"SELECT COUNT(*) AS count FROM files WHERE {where}",
+            f"SELECT COUNT(*) AS count FROM scan_files WHERE {where}",
             params,
         ).fetchone()
         return int(row["count"] if row else 0)
@@ -702,7 +997,7 @@ class StorageCache:
             return []
         query = f"""
             SELECT *
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
               AND ({' OR '.join(clauses)})
             LIMIT ?
@@ -716,7 +1011,7 @@ class StorageCache:
         rows = self.conn.execute(
             f"""
             SELECT DISTINCT {column} AS value
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
             ORDER BY value
             """,
@@ -728,7 +1023,7 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT drive, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
             GROUP BY drive
             ORDER BY total_bytes DESC
@@ -741,7 +1036,7 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT extension, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
             GROUP BY extension
             ORDER BY total_bytes DESC
@@ -755,7 +1050,7 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT folder, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
             GROUP BY folder
             ORDER BY total_bytes DESC
@@ -771,15 +1066,32 @@ class StorageCache:
             SELECT full_hash,
                    MIN(filename) AS sample_filename,
                    MIN(size) AS file_size_bytes,
-                   COUNT(*) AS file_count,
-                   (COUNT(*) - 1) * MIN(size) AS wasted_bytes,
-                   COUNT(*) * MIN(size) AS involved_bytes,
+                   COUNT(*) AS path_count,
+                   COUNT(DISTINCT CASE
+                       WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                       THEN drive || ':' || hardlink_key
+                       ELSE path
+                   END) AS file_count,
+                   (COUNT(DISTINCT CASE
+                       WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                       THEN drive || ':' || hardlink_key
+                       ELSE path
+                   END) - 1) * MIN(size) AS wasted_bytes,
+                   COUNT(DISTINCT CASE
+                       WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                       THEN drive || ':' || hardlink_key
+                       ELSE path
+                   END) * MIN(size) AS involved_bytes,
                    GROUP_CONCAT(DISTINCT drive) AS drives
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
               AND full_hash IS NOT NULL
             GROUP BY full_hash, size
-            HAVING COUNT(*) > 1
+            HAVING COUNT(DISTINCT CASE
+                WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                THEN drive || ':' || hardlink_key
+                ELSE path
+            END) > 1
             ORDER BY wasted_bytes DESC
             LIMIT ?
             """,
@@ -791,14 +1103,18 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT f.*
-            FROM files f
+            FROM scan_files f
             JOIN (
                 SELECT full_hash, size
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ?
                   AND full_hash IS NOT NULL
                 GROUP BY full_hash, size
-                HAVING COUNT(*) > 1
+                HAVING COUNT(DISTINCT CASE
+                    WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                    THEN drive || ':' || hardlink_key
+                    ELSE path
+                END) > 1
             ) d ON f.full_hash = d.full_hash AND f.size = d.size
             WHERE f.last_seen_scan_id = ?
             ORDER BY f.size DESC, f.path
@@ -812,15 +1128,16 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT p.*
-            FROM files p
+            FROM scan_files p
             WHERE p.last_seen_scan_id = ?
               AND p.drive = ?
               AND p.full_hash IS NOT NULL
               AND EXISTS (
-                  SELECT 1 FROM files b
+                  SELECT 1 FROM scan_files b
                   WHERE b.last_seen_scan_id = p.last_seen_scan_id
                     AND b.drive = ?
                     AND b.full_hash = p.full_hash
+                    AND b.size = p.size
               )
             ORDER BY p.size DESC, p.path
             LIMIT ?
@@ -833,15 +1150,16 @@ class StorageCache:
         rows = self.conn.execute(
             """
             SELECT p.*
-            FROM files p
+            FROM scan_files p
             WHERE p.last_seen_scan_id = ?
               AND p.drive = ?
               AND (
                   p.full_hash IS NULL OR NOT EXISTS (
-                      SELECT 1 FROM files b
+                      SELECT 1 FROM scan_files b
                       WHERE b.last_seen_scan_id = p.last_seen_scan_id
                         AND b.drive = ?
                         AND b.full_hash = p.full_hash
+                        AND b.size = p.size
                   )
               )
             ORDER BY p.size DESC, p.path
@@ -851,13 +1169,38 @@ class StorageCache:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def portable_backup_counts(self, scan_id: int, portable_drive: str, backup_drive: str) -> tuple[int, int]:
+        row = self._execute(
+            """
+            SELECT
+                SUM(
+                    CASE WHEN p.full_hash IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM scan_files b
+                        WHERE b.last_seen_scan_id = p.last_seen_scan_id
+                          AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
+                    ) THEN 1 ELSE 0 END
+                ) AS on_backup,
+                SUM(
+                    CASE WHEN p.full_hash IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM scan_files b
+                        WHERE b.last_seen_scan_id = p.last_seen_scan_id
+                          AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
+                    ) THEN 1 ELSE 0 END
+                ) AS not_on_backup
+            FROM scan_files p
+            WHERE p.last_seen_scan_id = ? AND p.drive = ?
+            """,
+            (backup_drive, backup_drive, scan_id, portable_drive),
+        ).fetchone()
+        return int(row["on_backup"] or 0), int(row["not_on_backup"] or 0)
+
     def old_editing_rows(self, scan_id: int, portable_drive: str, extensions: list[str], limit: int = 200) -> list[dict[str, Any]]:
         if not extensions:
             return []
         rows = self.conn.execute(
             f"""
             SELECT *
-            FROM files
+            FROM scan_files
             WHERE last_seen_scan_id = ?
               AND drive = ?
               AND extension IN ({','.join('?' for _ in extensions)})
@@ -880,7 +1223,14 @@ class StorageCache:
 
     def error_count(self, scan_id: int) -> int:
         row = self._execute(
-            "SELECT COUNT(*) AS count FROM scan_errors WHERE scan_id = ?",
+            "SELECT COUNT(*) AS count FROM scan_errors WHERE scan_id = ? AND severity != 'skipped'",
+            (scan_id,),
+        ).fetchone()
+        return int(row["count"] if row else 0)
+
+    def skipped_event_count(self, scan_id: int) -> int:
+        row = self._execute(
+            "SELECT COUNT(*) AS count FROM scan_errors WHERE scan_id = ? AND severity = 'skipped'",
             (scan_id,),
         ).fetchone()
         return int(row["count"] if row else 0)

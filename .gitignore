@@ -1,5 +1,6 @@
 # Python
 .venv/
+.build-venv/
 venv/
 __pycache__/
 *.py[cod]
@@ -34,3 +35,6 @@ reports/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Build backups
+*.spec.bak

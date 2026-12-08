@@ -33,6 +33,13 @@ def path_uri(value: str | None) -> str:
         return ""
 
 
+def physical_file_key(row: dict[str, Any]) -> str:
+    hardlink_key = str(row.get("hardlink_key") or "")
+    if hardlink_key:
+        return f"{row.get('drive', '')}:{hardlink_key}"
+    return str(row.get("path") or id(row))
+
+
 def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     backup_drive = str(config.get("backup_drive", "B")).upper()
     portable_drive = str(config.get("portable_drive", "P")).upper()
@@ -49,7 +56,11 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
         if row.get("full_hash"):
             hash_groups[row["full_hash"]].append(row)
 
-    duplicate_hashes = {key for key, members in hash_groups.items() if len(members) > 1}
+    duplicate_hashes = {
+        key
+        for key, members in hash_groups.items()
+        if len({physical_file_key(member) for member in members}) > 1
+    }
     backup_hashes = {
         row["full_hash"]
         for row in rows
@@ -58,7 +69,7 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
     duplicate_hashes_with_b = {
         full_hash
         for full_hash, members in hash_groups.items()
-        if len(members) > 1 and any(member.get("drive") == backup_drive for member in members)
+        if full_hash in duplicate_hashes and any(member.get("drive") == backup_drive for member in members)
     }
     duplicate_hashes_without_b = duplicate_hashes - duplicate_hashes_with_b
 
@@ -80,15 +91,17 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
     group_ids: dict[str, int] = {}
     duplicate_order = sorted(
         duplicate_hashes,
-        key=lambda item: int(hash_groups[item][0].get("size") or 0) * (len(hash_groups[item]) - 1),
+        key=lambda item: int(hash_groups[item][0].get("size") or 0)
+        * (len({physical_file_key(member) for member in hash_groups[item]}) - 1),
         reverse=True,
     )
     for idx, full_hash in enumerate(duplicate_order, start=1):
         group_ids[full_hash] = idx
         members = hash_groups[full_hash]
+        physical_count = len({physical_file_key(member) for member in members})
         size = int(members[0].get("size") or 0)
-        involved = size * len(members)
-        duplicate_review_bytes += size * (len(members) - 1)
+        involved = size * physical_count
+        duplicate_review_bytes += size * (physical_count - 1)
         duplicate_involved_bytes += involved
         biggest_group = max(biggest_group, involved)
 
@@ -191,11 +204,9 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
 
 def content_signatures(members: list[dict[str, Any]]) -> bool:
     signatures = {
-        (
-            int(member.get("size") or 0),
-            member.get("full_hash") or member.get("partial_hash") or "",
-        )
+        member.get("full_hash") or member.get("partial_hash")
         for member in members
+        if member.get("full_hash") or member.get("partial_hash")
     }
     return len(signatures) > 1
 
@@ -209,13 +220,15 @@ def duplicate_group_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for group_id, members in groups.items():
         size = int(members[0].get("size") or 0)
-        count = len(members)
+        path_count = len(members)
+        count = len({physical_file_key(member) for member in members})
         wasted = size * max(count - 1, 0)
         involved = size * count
         result.append(
             {
                 "group_id": group_id,
                 "file_count": count,
+                "path_count": path_count,
                 "file_size_bytes": size,
                 "file_size": human_bytes(size),
                 "wasted_bytes": wasted,

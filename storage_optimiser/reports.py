@@ -22,6 +22,7 @@ from .analysis import (
 from .cache import StorageCache
 from .config import load_config
 from .paths import ensure_app_dirs
+from .recovery import scan_freshness
 
 
 HEADERS = {
@@ -54,6 +55,8 @@ HEADERS = {
     "file_url": "Open file link",
     "phase": "Scan phase",
 }
+
+SPREADSHEET_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 FILE_COLUMNS = [
@@ -90,9 +93,9 @@ def collect_report_data(
     config_path: str | Path | None = None,
     scan_id: int | None = None,
 ) -> dict[str, Any]:
-    ensure_app_dirs()
     config = load_config(config_path)
-    max_rows = min(50_000, max(1, int(config.get("report_max_rows_per_sheet", 200000))))
+    ensure_app_dirs(config)
+    max_rows = min(200_000, max(1, int(config.get("report_max_rows_per_sheet", 200000))))
     cache = StorageCache(config["database_path"])
     try:
         if scan_id is None:
@@ -103,11 +106,33 @@ def collect_report_data(
         if scan is None:
             raise RuntimeError(f"Scan {scan_id} not found.")
         rows = cache.file_rows_filtered(scan_id, limit=max_rows)
+        total_rows = cache.file_rows_count(scan_id)
         errors = cache.error_rows(scan_id, limit=max_rows)
+        error_count = cache.error_count(scan_id)
+        p_on_b_count, p_not_on_b_count = cache.portable_backup_counts(
+            scan_id,
+            str(config.get("portable_drive", "P")),
+            str(config.get("backup_drive", "B")),
+        )
     finally:
         cache.close()
 
     enriched, metrics = enrich_files(rows, config)
+    metrics.update(
+        {
+            "total_files": int(scan.get("files_scanned") or 0),
+            "total_size": int(scan.get("bytes_scanned") or 0),
+            "duplicate_groups": int(scan.get("duplicate_groups") or 0),
+            "duplicate_review_bytes": int(scan.get("duplicate_review_bytes") or 0),
+            "duplicate_involved_bytes": int(scan.get("duplicate_involved_bytes") or 0),
+            "biggest_duplicate_group_bytes": int(scan.get("biggest_duplicate_group_bytes") or 0),
+            "files_already_backed_up_on_b": p_on_b_count,
+            "files_on_p_also_found_on_b": p_on_b_count,
+            "files_on_p_not_found_on_b": p_not_on_b_count,
+            "report_rows_loaded": len(rows),
+            "report_rows_available": total_rows,
+        }
+    )
     duplicate_rows = [row for row in enriched if row.get("duplicate_status") == "Duplicate"]
     duplicate_groups = duplicate_group_summary(enriched)
     p_on_b = [
@@ -131,6 +156,7 @@ def collect_report_data(
         "scan": scan,
         "scan_id": scan_id,
         "errors": errors,
+        "error_count": error_count,
         "metrics": metrics,
         "max_rows": max_rows,
         "tables": {
@@ -169,7 +195,7 @@ def export_excel_report(
 
     wb = Workbook()
     wb.remove(wb.active)
-    write_summary(wb, scan, metrics, len(errors), config)
+    write_summary(wb, scan, metrics, int(report["error_count"]), config)
     write_table(wb, "Duplicate Groups", tables["Duplicate Groups"], FILE_COLUMNS)
     write_table(
         wb,
@@ -178,6 +204,7 @@ def export_excel_report(
         [
             "group_id",
             "file_count",
+            "path_count",
             "file_size_bytes",
             "file_size",
             "wasted_bytes",
@@ -193,6 +220,7 @@ def export_excel_report(
         header_map={
             "group_id": "Duplicate group",
             "file_count": "File count",
+            "path_count": "Path count (includes hardlinks)",
             "file_size_bytes": "Each file bytes",
             "file_size": "Each file size",
             "wasted_bytes": "Review bytes",
@@ -282,10 +310,11 @@ def export_excel_report(
         wb,
         "Scan Errors",
         tables["Scan Errors"],
-        ["path", "phase", "error_type", "error_message", "created_at"],
+        ["path", "phase", "severity", "error_type", "error_message", "created_at"],
         header_map={
             "path": "Path",
             "phase": "Phase",
+            "severity": "Result kind",
             "error_type": "Error type",
             "error_message": "Error message",
             "created_at": "When",
@@ -323,7 +352,7 @@ def export_csv_report(
         output = Path(output_dir) if output_dir else report_dir / f"storage_report_scan_{scan_id}_{stamp}_csv"
         output.mkdir(parents=True, exist_ok=True)
 
-        metrics = basic_scan_metrics(scan, config)
+        metrics = basic_scan_metrics(scan, config, cache, scan_id)
         summary_rows = summary_rows_for(scan, metrics, cache.error_count(scan_id), config)
         write_csv(
             output / "summary.csv",
@@ -337,32 +366,53 @@ def export_csv_report(
                 SELECT full_hash,
                        MIN(filename) AS sample_filename,
                        MIN(size) AS file_size_bytes,
-                       COUNT(*) AS file_count,
-                       (COUNT(*) - 1) * MIN(size) AS wasted_bytes,
-                       COUNT(*) * MIN(size) AS involved_bytes,
+                       COUNT(*) AS path_count,
+                       COUNT(DISTINCT CASE
+                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                           THEN drive || ':' || hardlink_key
+                           ELSE path
+                       END) AS file_count,
+                       (COUNT(DISTINCT CASE
+                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                           THEN drive || ':' || hardlink_key
+                           ELSE path
+                       END) - 1) * MIN(size) AS wasted_bytes,
+                       COUNT(DISTINCT CASE
+                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                           THEN drive || ':' || hardlink_key
+                           ELSE path
+                       END) * MIN(size) AS involved_bytes,
                        GROUP_CONCAT(DISTINCT drive) AS drives
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
                 GROUP BY full_hash, size
-                HAVING COUNT(*) > 1
+                HAVING COUNT(DISTINCT CASE
+                    WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                    THEN drive || ':' || hardlink_key
+                    ELSE path
+                END) > 1
                 ORDER BY wasted_bytes DESC
                 """,
                 (scan_id,),
             ),
-            ["full_hash", "sample_filename", "file_size_bytes", "file_count", "wasted_bytes", "involved_bytes", "drives"],
+            ["full_hash", "sample_filename", "file_size_bytes", "file_count", "path_count", "wasted_bytes", "involved_bytes", "drives"],
         )
         write_csv(
             output / "duplicate_files.csv",
             cache.iter_query_rows(
                 """
                 SELECT f.*
-                FROM files f
+                FROM scan_files f
                 JOIN (
                     SELECT full_hash, size
-                    FROM files
+                    FROM scan_files
                     WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
                     GROUP BY full_hash, size
-                    HAVING COUNT(*) > 1
+                    HAVING COUNT(DISTINCT CASE
+                        WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
+                        THEN drive || ':' || hardlink_key
+                        ELSE path
+                    END) > 1
                 ) candidates ON candidates.full_hash = f.full_hash AND candidates.size = f.size
                 WHERE f.last_seen_scan_id = ?
                 ORDER BY f.path
@@ -374,14 +424,14 @@ def export_csv_report(
         write_csv(
             output / "scan_errors.csv",
             cache.iter_error_rows(scan_id),
-            ["path", "phase", "error_type", "error_message", "created_at"],
+            ["path", "phase", "severity", "error_type", "error_message", "created_at"],
         )
         write_csv(
             output / "folder_summary.csv",
             cache.iter_query_rows(
                 """
                 SELECT folder, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes
-                FROM files
+                FROM scan_files
                 WHERE last_seen_scan_id = ?
                 GROUP BY folder
                 ORDER BY total_bytes DESC
@@ -396,12 +446,63 @@ def export_csv_report(
                 cache.iter_file_rows(scan_id),
                 ["path", "folder", "drive", "filename", "extension", "size", "modified_at", "partial_hash", "full_hash"],
             )
+        write_csv(
+            output / "portable_already_backed_up.csv",
+            cache.iter_query_rows(
+                """
+                SELECT p.*
+                FROM scan_files p
+                WHERE p.last_seen_scan_id = ? AND p.drive = ? AND p.full_hash IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM scan_files b
+                      WHERE b.last_seen_scan_id = p.last_seen_scan_id
+                        AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
+                  )
+                ORDER BY p.size DESC, p.path
+                """,
+                (scan_id, config["portable_drive"], config["backup_drive"]),
+            ),
+            ["path", "folder", "drive", "filename", "extension", "size", "modified_at", "partial_hash", "full_hash"],
+        )
+        write_csv(
+            output / "portable_not_found_on_backup.csv",
+            cache.iter_query_rows(
+                """
+                SELECT p.*
+                FROM scan_files p
+                WHERE p.last_seen_scan_id = ? AND p.drive = ?
+                  AND (
+                      p.full_hash IS NULL OR NOT EXISTS (
+                          SELECT 1 FROM scan_files b
+                          WHERE b.last_seen_scan_id = p.last_seen_scan_id
+                            AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
+                      )
+                  )
+                ORDER BY p.size DESC, p.path
+                """,
+                (scan_id, config["portable_drive"], config["backup_drive"]),
+            ),
+            ["path", "folder", "drive", "filename", "extension", "size", "modified_at", "partial_hash", "full_hash"],
+        )
         return output
     finally:
         cache.close()
 
 
-def basic_scan_metrics(scan: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def basic_scan_metrics(
+    scan: dict[str, Any],
+    config: dict[str, Any],
+    cache: StorageCache | None = None,
+    scan_id: int | None = None,
+) -> dict[str, Any]:
+    on_backup = 0
+    not_on_backup = 0
+    if cache is not None and scan_id is not None:
+        on_backup, not_on_backup = cache.portable_backup_counts(
+            scan_id,
+            str(config.get("portable_drive", "P")),
+            str(config.get("backup_drive", "B")),
+        )
     return {
         "total_files": int(scan.get("files_scanned") or 0),
         "total_size": int(scan.get("bytes_scanned") or 0),
@@ -409,8 +510,9 @@ def basic_scan_metrics(scan: dict[str, Any], config: dict[str, Any]) -> dict[str
         "duplicate_review_bytes": int(scan.get("duplicate_review_bytes") or 0),
         "duplicate_involved_bytes": int(scan.get("duplicate_involved_bytes") or 0),
         "biggest_duplicate_group_bytes": int(scan.get("biggest_duplicate_group_bytes") or 0),
-        "files_already_backed_up_on_b": 0,
-        "files_on_p_also_found_on_b": 0,
+        "files_already_backed_up_on_b": on_backup,
+        "files_on_p_also_found_on_b": on_backup,
+        "files_on_p_not_found_on_b": not_on_backup,
         "large_file_threshold_bytes": int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024),
         "old_file_days": int(config.get("old_file_days", 365)),
     }
@@ -434,7 +536,7 @@ def export_scan_errors_csv(
         write_csv(
             output,
             cache.iter_error_rows(scan_id),
-            ["path", "phase", "error_type", "error_message", "created_at"],
+            ["path", "phase", "severity", "error_type", "error_message", "created_at"],
         )
         return output
     finally:
@@ -445,7 +547,17 @@ def write_csv(path: Path, rows: Iterable[dict[str, Any]], columns: list[str]) ->
     with path.open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(spreadsheet_safe_row(row) for row in rows)
+
+
+def spreadsheet_safe_value(value: Any) -> Any:
+    if isinstance(value, str) and value.startswith(SPREADSHEET_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def spreadsheet_safe_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: spreadsheet_safe_value(value) for key, value in row.items()}
 
 
 def safe_file_name(name: str) -> str:
@@ -459,10 +571,31 @@ def summary_rows_for(
     error_count: int,
     config: dict[str, Any],
 ) -> list[tuple[str, Any]]:
+    freshness, freshness_note = scan_freshness(scan)
+    status = str(scan.get("status") or "unknown")
+    if status == "complete":
+        completeness = "Complete at scan time. Current source may change later."
+    elif status == "complete_with_errors":
+        completeness = "Completed with unreadable or failed items. Results are incomplete for those paths."
+    elif status in {"cancelled", "stopped_by_user"}:
+        completeness = "Cancelled by user. Results are partial and must not support cleanup decisions."
+    elif status == "interrupted":
+        completeness = "Interrupted. Results are partial; resume or run a new validation scan."
+    elif status == "stale":
+        completeness = "Stale. Source changed or became unavailable after saved scan state."
+    else:
+        completeness = "Failed or unknown state. Results are incomplete."
     return [
         ("Metric", "Value"),
         ("Scan ID", scan.get("id")),
         ("Mode", scan.get("mode")),
+        ("Scan status", status),
+        ("Result completeness", completeness),
+        ("Source freshness", freshness),
+        ("Freshness detail", freshness_note),
+        ("Cache-derived hashes reused", int(scan.get("cache_hits") or 0)),
+        ("Resumed from scan ID", scan.get("resumed_from_scan_id") or ""),
+        ("Recovery note", scan.get("recovery_note") or ""),
         ("Started", scan.get("started_at")),
         ("Completed", scan.get("completed_at")),
         ("Total files scanned", metrics["total_files"]),
@@ -475,11 +608,20 @@ def summary_rows_for(
         ("Biggest duplicate group", human_bytes(metrics["biggest_duplicate_group_bytes"])),
         ("Files already backed up on B", metrics["files_already_backed_up_on_b"]),
         ("Files on P also found on B", metrics["files_on_p_also_found_on_b"]),
+        ("Files on P not found on B", metrics.get("files_on_p_not_found_on_b", 0)),
+        ("Rows loaded into Excel tables", metrics.get("report_rows_loaded", metrics["total_files"])),
+        ("Rows available for scan", metrics.get("report_rows_available", metrics["total_files"])),
         ("Large file threshold", human_bytes(metrics["large_file_threshold_bytes"])),
         ("Old file cutoff days", metrics["old_file_days"]),
         ("Scan errors / permission denied", error_count),
+        ("Unreadable or filtered items skipped", int(scan.get("files_skipped") or 0)),
+        ("Skip details suppressed after log cap", int(scan.get("skip_events_suppressed") or 0)),
         ("Safety", "Read-only. No delete, move, rename, or metadata change."),
-        ("Review wording", "Safe to review manually"),
+        (
+            "Safety guidance",
+            "A matching hash is never proof that a file is safe to delete. Check backup completeness, source identity, and scan state manually.",
+        ),
+        ("Review wording", "Candidate for manual review only"),
         ("Database", config["database_path"]),
     ]
 
@@ -488,13 +630,13 @@ def write_summary(wb: Workbook, scan: dict[str, Any], metrics: dict[str, Any], e
     ws = wb.create_sheet("Summary")
     rows = summary_rows_for(scan, metrics, error_count, config)
     for row in rows:
-        ws.append(row)
+        ws.append(tuple(spreadsheet_safe_value(value) for value in row))
     ws["A1"].font = Font(bold=True, color="FFFFFF")
     ws["B1"].font = Font(bold=True, color="FFFFFF")
     fill = PatternFill("solid", fgColor="1F2933")
     ws["A1"].fill = fill
     ws["B1"].fill = fill
-    ws["B20"].comment = Comment("Use review label only. No destructive action here.", "Codex")
+    ws["B5"].comment = Comment("Partial, stale, cancelled, or failed results need a new validation scan.", "Codex")
     ws.freeze_panes = "A2"
     ws.column_dimensions["A"].width = 32
     ws.column_dimensions["B"].width = 80
@@ -514,7 +656,7 @@ def write_table(
     headers = [header_map.get(col, col) for col in columns]
     ws.append(headers)
     for row in rows:
-        ws.append([row.get(col, "") for col in columns])
+        ws.append([spreadsheet_safe_value(row.get(col, "")) for col in columns])
     style_header(ws)
     ws.freeze_panes = "A2"
     if ws.max_row > 1:

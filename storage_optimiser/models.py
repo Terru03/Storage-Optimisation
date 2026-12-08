@@ -13,6 +13,7 @@ class FileRecord:
     modified_at: str
     partial_hash: str | None = None
     full_hash: str | None = None
+    hash_algorithm: str = "sha256"
     hardlink_key: str | None = None
     hardlink_count: int = 1
 

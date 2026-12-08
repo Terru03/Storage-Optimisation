@@ -13,8 +13,10 @@ from storage_optimiser.analysis import enrich_files, human_bytes, path_uri
 from storage_optimiser.cache import StorageCache
 from storage_optimiser.config import load_config
 from storage_optimiser.paths import PROJECT_ROOT
+from storage_optimiser.preflight import Severity, run_preflight
+from storage_optimiser.recovery import RecoveryAction, assess_recovery, scan_freshness
 from storage_optimiser.reports import export_csv_report, export_excel_report, export_scan_errors_csv
-from storage_optimiser.scan_control import request_stop, scan_status, start_background_scan
+from storage_optimiser.scan_control import read_log_tail, request_stop, scan_status, start_background_scan
 from storage_optimiser.scanner import StorageScanner, discover_windows_drive_details, discover_windows_drives
 
 
@@ -719,21 +721,41 @@ def human_duration(seconds: float | int | None) -> str:
     return f"{secs}s"
 
 
+ACTIVE_STATUSES = {"running", "stalled", "stopping"}
+
+
 def scan_eta(status: dict) -> str:
-    if status.get("status") != "running":
+    if status.get("status") not in ACTIVE_STATUSES:
         return "done"
-    started = parse_time(status.get("started_at"))
-    ratio = status.get("progress_ratio")
-    if not started or not isinstance(ratio, (int, float)) or ratio < 0.005:
-        return "still learning"
-    elapsed = (datetime.now(timezone.utc).astimezone() - started).total_seconds()
-    remaining = (elapsed / max(float(ratio), 0.001)) - elapsed
-    return human_duration(remaining)
+    eta = status.get("eta_seconds")
+    if isinstance(eta, (int, float)):
+        return human_duration(eta)
+    return "measuring speed"
+
+
+def step_amount_text(status: dict, value) -> str:
+    if status.get("step_unit") == "files":
+        return f"{int(value or 0):,} files"
+    return human_bytes(int(value or 0))
+
+
+def step_rate_text(status: dict) -> str:
+    rate = status.get("step_rate")
+    if not isinstance(rate, (int, float)):
+        return "..."
+    if status.get("step_unit") == "files":
+        return f"{rate:,.0f}/s"
+    return f"{human_bytes(rate)}/s"
+
+
+def step_rate_label(status: dict, active: bool) -> str:
+    unit = "Files/sec" if status.get("step_unit") == "files" else "Read speed"
+    return unit if active else f"Last {unit.lower()}"
 
 
 def scan_rates(status: dict) -> tuple[str, str, str]:
     stored_duration = status.get("duration_seconds")
-    if status.get("status") not in {"running", "stalled", "stopping"} and isinstance(stored_duration, (int, float)) and stored_duration > 0:
+    if status.get("status") not in ACTIVE_STATUSES and isinstance(stored_duration, (int, float)) and stored_duration > 0:
         elapsed = max(1.0, float(stored_duration))
     else:
         started = parse_time(status.get("started_at"))
@@ -745,61 +767,149 @@ def scan_rates(status: dict) -> tuple[str, str, str]:
     return human_duration(elapsed), f"{files / elapsed:.1f}/s", f"{human_bytes(bytes_scanned / elapsed)}/s"
 
 
-def render_progress(status: dict) -> None:
+def render_step_progress(status: dict) -> None:
+    step = status.get("step")
+    step_count = status.get("step_count") or 3
+    label = status.get("step_label") or str(status.get("phase") or "Working")
     ratio = status.get("progress_ratio")
-    phase = status.get("phase") or status.get("status") or "idle"
-    percent_text = "Percent unknown yet."
+    active = status.get("status") in ACTIVE_STATUSES
+    if not step:
+        if active:
+            st.progress(0.0, text="Starting scan...")
+        return
+    total = status.get("step_total") or 0
+    done = status.get("step_done") or 0
     if isinstance(ratio, (int, float)):
         ratio = max(0.0, min(float(ratio), 1.0))
-        percent_text = f"estimated {ratio * 100:.1f}%"
-        st.progress(ratio, text=f"Phase progress: {percent_text}")
-    elif status.get("status") == "running":
-        st.progress(0.0, text="Scan progress: working, percent unknown yet.")
-    elapsed, files_per_second, bytes_per_second = scan_rates(status)
-    updated_at = parse_time(status.get("updated_at"))
-    if updated_at:
-        age = human_duration((datetime.now(timezone.utc).astimezone() - updated_at).total_seconds())
+        amount = f"{step_amount_text(status, done)} of {step_amount_text(status, total)}" if total else ""
+        text = f"Step {step} of {step_count}: {label}"
+        if amount:
+            text += f" | {amount} ({ratio * 100:.1f}%)"
+        if active:
+            eta = status.get("eta_seconds")
+            if isinstance(eta, (int, float)):
+                text += f" | about {human_duration(eta)} left in this step"
+            else:
+                text += " | measuring speed..."
+        st.progress(ratio, text=text)
     else:
-        age = "unknown"
-    worker = "yes" if status.get("pid_running") else "no"
-    running_dot = '<span class="status-dot" aria-hidden="true"></span>' if status.get("status") == "running" else ""
+        st.progress(0.0, text=f"Step {step} of {step_count}: {label} | {step_amount_text(status, done)} so far")
+    if active and step == 1:
+        st.caption(
+            "Step 1 lists every file. Steps 2 and 3 only read files that could be duplicates, "
+            "so their size is known once step 1 ends."
+        )
+    elif active and step == 2:
+        st.caption(
+            "Step 2 reads three small samples from each same-size file. "
+            "Step 3 then reads whole files only where the samples match."
+        )
+
+
+def render_progress(status: dict) -> None:
+    state = str(status.get("status") or "idle")
+    active = state in ACTIVE_STATUSES
+    render_step_progress(status)
+
+    if state == "stalled":
+        st.warning(
+            (status.get("message") or "No progress signal for a while.")
+            + " A drive may be waking up or stuck on a damaged file. If this lasts more than a few minutes,"
+            " stop the scan and start it again: finished work is reused."
+        )
+    elif state == "stopping":
+        st.info("Stopping after the current file. Work done so far is kept for the next run.")
+    elif state == "failed":
+        st.error("Scan failed. " + str(status.get("message") or status.get("last_error_message") or "No exception text saved."))
+    elif state == "interrupted":
+        st.warning(
+            "The scan worker ended before finishing (PC restart, crash or forced close). "
+            "Start the scan again: files already hashed are reused, so it continues where it left off."
+        )
+    elif state in {"cancelled", "stopped_by_user"}:
+        st.info("Scan was stopped. Results below are partial. Start again to continue.")
+    elif state == "stale":
+        st.warning("Saved scan is stale because a source changed or became unavailable.")
+    elif state == "blocked":
+        st.error(status.get("message") or "Preflight blocked scan.")
+    elif state in {"complete", "complete_with_errors"}:
+        elapsed, _files_per_second, _bytes_per_second = scan_rates(status)
+        summary = (
+            f"Scan finished in {elapsed}: {int(status.get('files_scanned') or 0):,} files, "
+            f"{int(status.get('duplicate_groups_found') or 0):,} duplicate groups. Results are below."
+        )
+        if state == "complete_with_errors":
+            st.warning(summary + f" {int(status.get('errors') or 0):,} files could not be read (see Diagnostics).")
+        else:
+            st.success(summary)
+
+    if active or state in {"cancelled", "stopped_by_user", "interrupted", "failed"}:
+        elapsed, _files_per_second, _bytes_per_second = scan_rates(status)
+        st.markdown(
+            '<div class="card-grid">'
+            + card("Elapsed", elapsed, f"step {status.get('step') or '-'} of {status.get('step_count') or 3}")
+            + card(step_rate_label(status, active), step_rate_text(status), "recent average")
+            + card(
+                "Duplicates found",
+                f"{int(status.get('duplicate_groups_found') or 0):,}",
+                f"{human_bytes(status.get('estimated_space_involved') or 0)} in those groups",
+            )
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+        active_files = status.get("active_files") or {}
+        if active and active_files:
+            reading = " | ".join(f"{drive}: {Path(path).name}" for drive, path in sorted(active_files.items()))
+            st.caption(f"Reading now: {reading}")
+        elif active and status.get("current_folder"):
+            st.caption(f"Now: {status.get('current_folder')}")
+
+    if state in {"failed", "interrupted"} and status.get("log_path"):
+        tail = read_log_tail(status.get("log_path"))
+        with st.expander("Scan worker log (last lines)", expanded=state == "failed"):
+            st.caption(str(status.get("log_path")))
+            st.code(tail or "Log is empty.", language="text")
+
+    updated_at = parse_time(status.get("updated_at"))
+    age = human_duration((datetime.now(timezone.utc).astimezone() - updated_at).total_seconds()) if updated_at else "unknown"
     heartbeat_age = status.get("heartbeat_age_seconds")
     heartbeat_text = human_duration(heartbeat_age) if heartbeat_age is not None else "unknown"
-    if status.get("status") == "stalled":
-        st.warning(status.get("message") or "Scan may be stalled.")
-    if status.get("status") == "failed":
-        st.error(
-            "Scan failed. "
-            + str(status.get("message") or status.get("last_error_message") or "No exception text saved.")
+    elapsed, files_per_second, bytes_per_second = scan_rates(status)
+    worker = "yes" if status.get("pid_running") else "no"
+    with st.expander("Technical details", expanded=False):
+        st.markdown(
+            f"""
+            <div class="pulse-box">
+            <b>{html.escape(state)}</b> | Phase: {html.escape(str(status.get('phase') or state))} | Worker alive: {worker}<br>
+            Mode: {html.escape(str(status.get('mode') or ''))}<br>
+            Drive: {html.escape(str(status.get('current_drive') or ''))}<br>
+            Folder: {html.escape(str(status.get('current_folder') or ''))}<br>
+            File: {html.escape(str(status.get('current_file') or ''))}<br>
+            Files discovered/indexed/hashed: {int(status.get('files_discovered') or 0):,} / {int(status.get('files_indexed') or status.get('files_scanned') or 0):,} / {int(status.get('files_hashed') or 0):,}<br>
+            Hashes reused from earlier scans: {int(status.get('cache_hits') or 0):,}<br>
+            Files skipped/errors: {int(status.get('files_skipped') or 0):,} / {int(status.get('errors') or 0):,}<br>
+            Skip details suppressed: {int(status.get('skip_events_suppressed') or 0):,}<br>
+            Files listed: {int(status.get('files_scanned') or 0):,} ({html.escape(files_per_second)})<br>
+            Data listed: {human_bytes(status.get('bytes_scanned') or 0)} ({html.escape(bytes_per_second)})<br>
+            Time run: {html.escape(elapsed)} | Time left in step: {html.escape(scan_eta(status))}<br>
+            Last heartbeat: {html.escape(str(status.get('heartbeat_at') or status.get('updated_at') or ''))} ({html.escape(heartbeat_text)} ago, updated {html.escape(age)} ago)<br>
+            Last error: {html.escape(str(status.get('last_error_phase') or ''))} | {html.escape(str(status.get('last_error_path') or ''))}<br>
+            Error detail: {html.escape(str(status.get('last_error_message') or status.get('message') or ''))}<br>
+            Recovery: {html.escape(str(status.get('recovery_note') or ''))}<br>
+            Worker log: {html.escape(str(status.get('log_path') or ''))}
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
-    st.markdown(
-        f"""
-        <div class="pulse-box">
-        <b>{running_dot}{html.escape(str(status.get('status', 'idle')))}</b> | Phase: {html.escape(str(phase))} | Worker alive: {worker}<br>
-        Mode: {html.escape(str(status.get('mode') or ''))}<br>
-        Drive: {html.escape(str(status.get('current_drive') or ''))}<br>
-        Folder: {html.escape(str(status.get('current_folder') or ''))}<br>
-        File: {html.escape(str(status.get('current_file') or ''))}<br>
-        Files discovered/indexed/hashed: {int(status.get('files_discovered') or 0):,} / {int(status.get('files_indexed') or status.get('files_scanned') or 0):,} / {int(status.get('files_hashed') or 0):,}<br>
-        Files skipped/errors: {int(status.get('files_skipped') or 0):,} / {int(status.get('errors') or 0):,}<br>
-        Files scanned: {int(status.get('files_scanned') or 0):,} ({html.escape(files_per_second)})<br>
-        Data indexed: {human_bytes(status.get('bytes_scanned') or 0)} ({html.escape(bytes_per_second)})<br>
-        Time run: {html.escape(elapsed)} | Time left: {html.escape(scan_eta(status))}<br>
-        Last heartbeat: {html.escape(str(status.get('heartbeat_at') or status.get('updated_at') or ''))} ({html.escape(heartbeat_text)} ago)<br>
-        Last error: {html.escape(str(status.get('last_error_phase') or ''))} | {html.escape(str(status.get('last_error_path') or ''))}<br>
-        Error detail: {html.escape(str(status.get('last_error_message') or status.get('message') or ''))}<br>
-        Duplicate groups found: {int(status.get('duplicate_groups_found') or 0):,}<br>
-        Estimated space involved: {human_bytes(status.get('estimated_space_involved') or 0)}<br>
-        Progress: {html.escape(percent_text)}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 
 @st.fragment(run_every="2s")
 def render_live_progress(config: dict) -> None:
-    render_progress(scan_status(config))
+    status = scan_status(config)
+    render_progress(status)
+    if status.get("status") not in ACTIVE_STATUSES:
+        # Scan just ended: reload the whole page so results and buttons update.
+        st.rerun(scope="app")
 
 
 def mode_roots(config: dict, mode: str) -> list[str]:
@@ -997,12 +1107,12 @@ def _sidebar_checkbox_group(title: str, values: list[str], key_prefix: str) -> l
     return selected
 
 
-def sidebar_filters(cache: StorageCache, scan_id: int) -> tuple[dict, int, int]:
+def sidebar_filters(db_path: str, scan_id: int, version: str) -> tuple[dict, int, int]:
     st.sidebar.markdown('<div class="sidebar-title">Results Filters</div>', unsafe_allow_html=True)
     st.sidebar.caption("These filters only affect displayed results. They do not change scan targets.")
 
-    drives = cache.distinct_values(scan_id, "drive")
-    extensions = [ext or "(none)" for ext in cache.distinct_values(scan_id, "extension")]
+    drives = load_distinct_values(db_path, scan_id, version, "drive")
+    extensions = [ext or "(none)" for ext in load_distinct_values(db_path, scan_id, version, "extension")]
 
     selected_drives = _sidebar_checkbox_group("Drive", drives, "drive_filter")
     selected_exts = _sidebar_checkbox_group("Extension", extensions, "extension_filter")
@@ -1064,6 +1174,86 @@ def possible_duplicate_folder_rows(folder_rows: list[dict]) -> list[dict]:
     return out
 
 
+def scan_version(scan: dict) -> str:
+    return "|".join(str(scan.get(key) or "") for key in ("status", "updated_at", "completed_at", "files_scanned"))
+
+
+@st.cache_data(show_spinner="Loading scan results...", max_entries=6, ttl=6 * 3600)
+def load_scan_views(db_path: str, scan_id: int, version: str, config_json: str) -> dict:
+    """Heavy result tables, computed once per scan version instead of on every click."""
+    config = json.loads(config_json)
+    cache = StorageCache(db_path)
+    try:
+        portable_drive = config["portable_drive"]
+        backup_drive = config["backup_drive"]
+        large_not_b = annotate_rows(
+            cache,
+            scan_id,
+            cache.file_rows_filtered(
+                scan_id,
+                {"min_size": int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)},
+                limit=200,
+            ),
+            config,
+        )
+        folder_rows = folder_summary_for_table(cache.folder_summary_rows(scan_id, limit=500))
+        takeout_a = cache.file_rows_filtered(scan_id, {"search": "takeout"}, limit=300)
+        takeout_b = cache.file_rows_filtered(
+            scan_id,
+            {"extension_family": [".zip", ".json", ".jpg", ".jpeg", ".mp4", ".mov", ".heic", ".dng"]},
+            limit=300,
+        )
+        takeout_by_path = {row["path"]: row for row in [*takeout_a, *takeout_b]}
+        duplicate_groups = duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500))
+        return {
+            "drive_summary": add_size_text(cache.drive_summary_rows(scan_id)),
+            "extension_summary": add_size_text(cache.extension_summary_rows(scan_id)),
+            "duplicate_rows": annotate_rows(cache, scan_id, cache.duplicate_file_rows(scan_id, limit=500), config),
+            "duplicate_groups": duplicate_groups,
+            "p_on_b": annotate_rows(cache, scan_id, cache.p_files_on_b_rows(scan_id, portable_drive, backup_drive), config),
+            "p_not_on_b": annotate_rows(
+                cache, scan_id, cache.p_files_not_on_b_rows(scan_id, portable_drive, backup_drive), config
+            ),
+            "old_editing": annotate_rows(
+                cache,
+                scan_id,
+                cache.old_editing_rows(scan_id, portable_drive, config.get("possible_old_editing_extensions", []), 200),
+                config,
+            ),
+            "large_not_b": [row for row in large_not_b if not row.get("exact_duplicate_exists_on_b")],
+            "folder_rows": folder_rows,
+            "duplicate_folder_rows": possible_duplicate_folder_rows(folder_rows),
+            "takeout_rows": annotate_rows(cache, scan_id, list(takeout_by_path.values()), config),
+            "top_files": annotate_rows(cache, scan_id, cache.file_rows_filtered(scan_id, {}, limit=100), config),
+        }
+    finally:
+        cache.close()
+
+
+@st.cache_data(show_spinner=False, max_entries=32, ttl=6 * 3600)
+def load_distinct_values(db_path: str, scan_id: int, version: str, column: str) -> list:
+    cache = StorageCache(db_path)
+    try:
+        return cache.distinct_values(scan_id, column)
+    finally:
+        cache.close()
+
+
+@st.cache_data(show_spinner="Filtering files...", max_entries=32, ttl=6 * 3600)
+def load_filtered_page(
+    db_path: str, scan_id: int, version: str, config_json: str, filters_json: str, page_size: int, page: int
+) -> tuple[int, list[dict]]:
+    config = json.loads(config_json)
+    filters = json.loads(filters_json)
+    cache = StorageCache(db_path)
+    try:
+        total = cache.file_rows_count(scan_id, filters)
+        rows = cache.file_rows_filtered(scan_id, filters, limit=page_size, offset=(page - 1) * page_size)
+        return total, annotate_rows(cache, scan_id, rows, config)
+    finally:
+        cache.close()
+
+
 def diagnostics_rows(
     config: dict,
     cache: StorageCache,
@@ -1091,6 +1281,7 @@ def diagnostics_rows(
         {"name": "P: status", "value": p_status},
         {"name": "Scan errors", "value": error_count},
         {"name": "Files skipped", "value": (scan or {}).get("files_skipped", 0)},
+        {"name": "Skip details suppressed", "value": (scan or {}).get("skip_events_suppressed", 0)},
         {"name": "Last error path", "value": (latest_error or {}).get("path", "")},
         {"name": "Last error phase", "value": (latest_error or {}).get("phase", "")},
         {"name": "Last error message", "value": (latest_error or {}).get("error_message", "")},
@@ -1171,11 +1362,53 @@ def main() -> None:
         st.warning("Full scan can take hours. It scans selected fixed/removable drives and writes only app cache/report files.")
         full_confirmed = st.checkbox("I understand, start full scan")
 
+    section_label("Preflight")
+    preflight = run_preflight(mode, roots, config)
+    for finding in preflight.findings:
+        text = finding.message + (f" | {finding.path}" if finding.path else "")
+        if finding.severity == Severity.BLOCKING:
+            st.error(text)
+        elif finding.severity == Severity.WARNING:
+            st.warning(text)
+    if not preflight.blocked and preflight.warnings == 0:
+        st.success("Preflight ready. No warning or blocking problem found.")
+
+    recovery_choice = "auto"
+    recovery_plan = None
+    if roots and not preflight.blocked:
+        recovery_cache = StorageCache(config["database_path"])
+        try:
+            recovery_plan = assess_recovery(recovery_cache, mode, roots)
+        finally:
+            recovery_cache.close()
+        if recovery_plan.action == RecoveryAction.RESUME:
+            st.info(recovery_plan.message)
+            selected_recovery = st.radio(
+                "Recovery path",
+                ["Resume validated cached work", "Start new validation scan"],
+                horizontal=True,
+            )
+            recovery_choice = "resume" if selected_recovery.startswith("Resume") else "restart"
+        elif recovery_plan.action == RecoveryAction.RESTART_VALIDATE:
+            st.warning(recovery_plan.message)
+            recovery_choice = "restart"
+
     col_a, col_b, col_c, col_d = st.columns([1, 1, 1, 1])
     with col_a:
-        start_disabled = status.get("status") in {"running", "stalled", "stopping"} or not roots or (mode == "full" and not full_confirmed)
+        start_disabled = (
+            status.get("status") in {"running", "stalled", "stopping"}
+            or not roots
+            or preflight.blocked
+            or (mode == "full" and not full_confirmed)
+        )
         if st.button("Start scan", use_container_width=True, disabled=start_disabled):
-            start_background_scan(mode, roots, config)
+            start_background_scan(
+                mode,
+                roots,
+                config,
+                recovery=recovery_choice,
+                full_scan_confirmed=full_confirmed,
+            )
             st.rerun()
     with col_b:
         if st.button("Stop Scan", use_container_width=True, disabled=status.get("status") not in {"running", "stalled", "stopping"}):
@@ -1191,7 +1424,7 @@ def main() -> None:
             st.success(f"CSV report folder: {output}")
 
     section_label("Scan Status")
-    if status.get("status") == "running":
+    if status.get("status") in ACTIVE_STATUSES:
         render_live_progress(config)
     else:
         render_progress(status)
@@ -1205,55 +1438,40 @@ def main() -> None:
             return
 
         scan_metrics = dict(scan)
+        freshness, freshness_note = scan_freshness(scan_metrics)
+        if freshness == "stale":
+            st.warning(f"Latest result is stale. {freshness_note}")
+        elif scan.get("status") in {"interrupted", "cancelled", "stopped_by_user", "failed"}:
+            st.warning("Latest result is incomplete. Run recovery or a new validation scan before storage decisions.")
+        else:
+            st.caption(f"Source freshness: {freshness}. {freshness_note}")
         section_label("Storage Summary")
         render_cards(scan_metrics)
 
-        drive_summary = add_size_text(cache.drive_summary_rows(scan_id))
+        version = scan_version(scan_metrics)
+        config_json = json.dumps(config, sort_keys=True, default=str)
+        views = load_scan_views(config["database_path"], scan_id, version, config_json)
+        drive_summary = views["drive_summary"]
         drive_capacity = available_drive_rows(config, drive_summary)
         diagnostics, recent_errors = diagnostics_rows(config, cache, scan_id, drive_capacity, status)
-        filters, page_size, page = sidebar_filters(cache, scan_id)
-        total_filtered = cache.file_rows_count(scan_id, filters)
-        offset = (page - 1) * page_size
-        page_rows = annotate_rows(
-            cache,
+        filters, page_size, page = sidebar_filters(config["database_path"], scan_id, version)
+        total_filtered, page_rows = load_filtered_page(
+            config["database_path"],
             scan_id,
-            cache.file_rows_filtered(scan_id, filters, limit=page_size, offset=offset),
-            config,
+            version,
+            config_json,
+            json.dumps(filters, sort_keys=True),
+            page_size,
+            page,
         )
-
-        duplicate_rows = annotate_rows(cache, scan_id, cache.duplicate_file_rows(scan_id, limit=500), config)
-        portable_drive = config["portable_drive"]
-        backup_drive = config["backup_drive"]
-        p_on_b = annotate_rows(cache, scan_id, cache.p_files_on_b_rows(scan_id, portable_drive, backup_drive), config)
-        p_not_on_b = annotate_rows(cache, scan_id, cache.p_files_not_on_b_rows(scan_id, portable_drive, backup_drive), config)
-        old_editing = annotate_rows(
-            cache,
-            scan_id,
-            cache.old_editing_rows(scan_id, portable_drive, config.get("possible_old_editing_extensions", []), 200),
-            config,
-        )
-        large_not_b = annotate_rows(
-            cache,
-            scan_id,
-            cache.file_rows_filtered(
-                scan_id,
-                {"min_size": int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)},
-                limit=200,
-            ),
-            config,
-        )
-        large_not_b = [row for row in large_not_b if not row.get("exact_duplicate_exists_on_b")]
-
-        folder_rows = folder_summary_for_table(cache.folder_summary_rows(scan_id, limit=500))
-        duplicate_folder_rows = possible_duplicate_folder_rows(folder_rows)
-        takeout_a = cache.file_rows_filtered(scan_id, {"search": "takeout"}, limit=300)
-        takeout_b = cache.file_rows_filtered(
-            scan_id,
-            {"extension_family": [".zip", ".json", ".jpg", ".jpeg", ".mp4", ".mov", ".heic", ".dng"]},
-            limit=300,
-        )
-        takeout_by_path = {row["path"]: row for row in [*takeout_a, *takeout_b]}
-        takeout_rows = annotate_rows(cache, scan_id, list(takeout_by_path.values()), config)
+        duplicate_rows = views["duplicate_rows"]
+        p_on_b = views["p_on_b"]
+        p_not_on_b = views["p_not_on_b"]
+        old_editing = views["old_editing"]
+        large_not_b = views["large_not_b"]
+        folder_rows = views["folder_rows"]
+        duplicate_folder_rows = views["duplicate_folder_rows"]
+        takeout_rows = views["takeout_rows"]
 
         st.markdown(
             f'<div class="panel"><b>Latest scan</b><br>'
@@ -1280,20 +1498,21 @@ def main() -> None:
                 "drive", "status", "total_capacity", "used_space", "free_space", "scanned_file_count", "scanned_size"
             ], 330)
             render_table("Space by drive", rows_to_df(drive_summary), ["drive", "file_count", "total_size", "total_bytes"], 260)
-            render_table("Space by extension", rows_to_df(add_size_text(cache.extension_summary_rows(scan_id))), [
+            render_table("Space by extension", rows_to_df(views["extension_summary"]), [
                 "extension", "file_count", "total_size", "total_bytes"
             ], 360)
         with tab_priorities:
             st.caption("Top review priorities are information only. Use safe to review manually wording.")
+            render_table("P files NOT found on B (no exact copy, check before freeing space)", rows_to_df(p_not_on_b), FILE_COLUMNS, 360)
             render_table("P files already backed up on B", rows_to_df(p_on_b), FILE_COLUMNS, 360)
-            render_table("Biggest duplicate groups", rows_to_df(duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 100))), [
-                "group_id", "file_count", "wasted_space", "involved_space", "drives", "sample_filename", "full_hash"
+            render_table("Biggest duplicate groups", rows_to_df(views["duplicate_groups"][:100]), [
+                "group_id", "file_count", "path_count", "wasted_space", "involved_space", "drives", "sample_filename", "full_hash"
             ], 360)
             render_table("Old editing files on P", rows_to_df(old_editing), FILE_COLUMNS, 360)
             render_table("Large files not on B", rows_to_df(large_not_b), FILE_COLUMNS, 360)
         with tab_duplicates:
-            render_table("Duplicate groups sorted by wasted space", rows_to_df(duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500))), [
-                "group_id", "file_count", "file_size", "wasted_space", "involved_space", "drives", "sample_filename", "full_hash"
+            render_table("Duplicate groups sorted by wasted space", rows_to_df(views["duplicate_groups"]), [
+                "group_id", "file_count", "path_count", "file_size", "wasted_space", "involved_space", "drives", "sample_filename", "full_hash"
             ], 440)
             render_table("Duplicate file rows", rows_to_df(duplicate_rows), FILE_COLUMNS, 460)
             render_table("Possible duplicate folders", rows_to_df(duplicate_folder_rows), [
@@ -1302,7 +1521,7 @@ def main() -> None:
         with tab_space:
             render_table("Top 50 biggest folders", rows_to_df(folder_rows[:50]), ["folder", "open_folder", "file_count", "total_size", "total_bytes"], 430)
             render_folder_links(folder_rows[:12])
-            top_files = annotate_rows(cache, scan_id, cache.file_rows_filtered(scan_id, {}, limit=100), config)
+            top_files = views["top_files"]
             render_table("Top 100 biggest files", rows_to_df(top_files), FILE_COLUMNS, 520)
         with tab_takeout:
             st.caption("Google Takeout ZIPs, JSON metadata, and common extracted media are grouped here for review.")

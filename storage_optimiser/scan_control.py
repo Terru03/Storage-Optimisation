@@ -1,7 +1,6 @@
 import json
 import os
 import subprocess
-import sys
 import ctypes
 import time
 import uuid
@@ -10,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import load_config
-from .paths import PROJECT_ROOT, ensure_app_dirs
+from .paths import FROZEN, PROJECT_ROOT, SOURCE_ROOT, ensure_app_dirs
+from .preflight import format_preflight, run_preflight
+from .runtime import cli_command
 
 
 def now_text() -> str:
@@ -83,9 +84,47 @@ def scan_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
     progress = read_json(config["progress_path"])
     status = control.get("status") or progress.get("phase") or "idle"
     pid_running = is_pid_running(control.get("pid"))
+    persisted_scan_id = progress.get("scan_id")
+    if not persisted_scan_id and config.get("database_path"):
+        from .cache import StorageCache
+
+        cache = StorageCache(config["database_path"])
+        try:
+            persisted_scan_id = cache.latest_running_scan_id()
+        finally:
+            cache.close()
+        if persisted_scan_id and status == "idle":
+            status = "running"
     if status in {"running", "stopping", "stalled"} and not pid_running:
-        terminal_phases = {"complete", "complete_with_errors", "stopped_by_user", "failed"}
-        status = progress.get("phase") if progress.get("phase") in terminal_phases else "failed"
+        terminal_phases = {
+            "complete",
+            "complete_with_errors",
+            "cancelled",
+            "stopped_by_user",
+            "failed",
+            "interrupted",
+            "stale",
+        }
+        status = progress.get("phase") if progress.get("phase") in terminal_phases else "interrupted"
+        scan_id = persisted_scan_id
+        if scan_id:
+            from .cache import StorageCache
+            from .recovery import reconcile_orphaned_scan
+
+            cache = StorageCache(config["database_path"])
+            try:
+                reconcile_orphaned_scan(cache, int(scan_id), worker_running=False)
+            finally:
+                cache.close()
+        if status == "interrupted":
+            control.update(
+                {
+                    "status": "interrupted",
+                    "updated_at": now_text(),
+                    "message": "Scan worker ended before completion. Resume validated cache or start a new validation scan.",
+                }
+            )
+            write_json(config["scan_control_path"], control)
     heartbeat_at = progress.get("heartbeat_at") or progress.get("updated_at") or control.get("updated_at")
     heartbeat_age_seconds = None
     if heartbeat_at:
@@ -105,7 +144,7 @@ def scan_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "status": status,
         "pid": control.get("pid"),
         "pid_running": pid_running,
-        "scan_id": progress.get("scan_id"),
+        "scan_id": persisted_scan_id,
         "mode": progress.get("mode") or control.get("mode"),
         "phase": progress.get("phase", ""),
         "started_at": progress.get("started_at") or control.get("started_at"),
@@ -120,6 +159,7 @@ def scan_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "files_indexed": progress.get("files_indexed", 0),
         "files_hashed": progress.get("files_hashed", 0),
         "files_skipped": progress.get("files_skipped", 0),
+        "skip_events_suppressed": progress.get("skip_events_suppressed", 0),
         "errors": progress.get("errors", 0),
         "last_error_path": progress.get("last_error_path", ""),
         "last_error_phase": progress.get("last_error_phase", ""),
@@ -136,30 +176,121 @@ def scan_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
         "progress_ratio": progress.get("progress_ratio"),
         "message": message,
         "roots": control.get("roots", []),
+        "recovery_note": progress.get("recovery_note", ""),
+        "resumed_from_scan_id": progress.get("resumed_from_scan_id"),
+        "stored_status": progress.get("phase", ""),
+        "log_path": control.get("log_path", ""),
+        "active_files": progress.get("active_files") or {},
     }
+    for key in ("step", "step_count", "step_label", "step_unit", "step_done", "step_total", "step_rate", "eta_seconds"):
+        merged[key] = progress.get(key)
     return merged
 
 
-def start_background_scan(mode: str, roots: list[str], config: dict[str, Any] | None = None) -> dict[str, Any]:
-    ensure_app_dirs()
+def worker_log_dir(config: dict[str, Any]) -> Path:
+    anchor = config.get("database_path") or config.get("progress_path") or config["scan_control_path"]
+    return Path(anchor).parent / "logs"
+
+
+def new_worker_log_path(config: dict[str, Any], keep: int = 20) -> Path:
+    log_dir = worker_log_dir(config)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    old_logs = sorted(log_dir.glob("scan-*.log"))
+    for old in old_logs[: max(0, len(old_logs) - (keep - 1))]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return log_dir / f"scan-{stamp}.log"
+
+
+def read_log_tail(path: str | Path | None, max_lines: int = 40, max_bytes: int = 64 * 1024) -> str:
+    if not path:
+        return ""
+    target = Path(path)
+    try:
+        size = target.stat().st_size
+        with open(target, "rb") as handle:
+            handle.seek(max(0, size - max_bytes))
+            text = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [line for line in text.replace("\r", "\n").split("\n") if line.strip()]
+    return "\n".join(lines[-max_lines:])
+
+
+def launch_detached(command: list[str], log_handle) -> subprocess.Popen:
+    """Start the scan worker so it survives the dashboard closing, logging to log_handle."""
+    # Source runs need the code folder as cwd for "python -m"; the app home may live elsewhere.
+    common = {
+        "cwd": str(PROJECT_ROOT if FROZEN else SOURCE_ROOT),
+        "stdin": subprocess.DEVNULL,
+        "stdout": log_handle,
+        "stderr": subprocess.STDOUT,
+        "env": {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
+    }
+    if os.name != "nt":
+        return subprocess.Popen(command, start_new_session=True, **common)
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    for flags in (detached | new_group | breakaway, detached | new_group, no_window):
+        try:
+            return subprocess.Popen(command, creationflags=flags, **common)
+        except OSError:
+            continue
+    return subprocess.Popen(command, **common)
+
+
+def start_background_scan(
+    mode: str,
+    roots: list[str],
+    config: dict[str, Any] | None = None,
+    recovery: str = "auto",
+    full_scan_confirmed: bool = False,
+) -> dict[str, Any]:
     config = config or load_config()
+    ensure_app_dirs(config)
     existing = scan_status(config)
     if existing.get("status") in {"running", "stalled", "stopping"}:
         return existing
+    preflight = run_preflight(mode, roots, config)
+    if mode == "full" and not full_scan_confirmed:
+        payload = {
+            "status": "blocked",
+            "mode": mode,
+            "roots": roots,
+            "updated_at": now_text(),
+            "message": "Full scan needs explicit confirmation.",
+            "preflight": preflight.to_dict(),
+        }
+        write_json(config["scan_control_path"], payload)
+        return payload
+    if preflight.blocked:
+        payload = {
+            "status": "blocked",
+            "mode": mode,
+            "roots": roots,
+            "updated_at": now_text(),
+            "message": format_preflight(preflight),
+            "preflight": preflight.to_dict(),
+        }
+        write_json(config["scan_control_path"], payload)
+        return payload
     stop_path = Path(config["stop_request_path"])
     if stop_path.exists():
         stop_path.unlink()
-    command = [sys.executable, "-m", "storage_optimiser.cli", "scan", "--mode", mode]
+    command = cli_command("scan", "--mode", mode, "--recovery", recovery)
+    if full_scan_confirmed:
+        command.append("--confirm-full-scan")
     for root in roots:
         command.extend(["--root", root])
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    process = subprocess.Popen(
-        command,
-        cwd=str(PROJECT_ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
-    )
+    log_path = new_worker_log_path(config)
+    with open(log_path, "ab", buffering=0) as log_handle:
+        log_handle.write(f"[{now_text()}] Starting: {subprocess.list2cmdline(command)}\n".encode("utf-8", "replace"))
+        process = launch_detached(command, log_handle)
     payload = {
         "status": "running",
         "pid": process.pid,
@@ -167,7 +298,8 @@ def start_background_scan(mode: str, roots: list[str], config: dict[str, Any] | 
         "roots": roots,
         "started_at": now_text(),
         "updated_at": now_text(),
-        "message": "Scan running in background.",
+        "log_path": str(log_path),
+        "message": "Scan running in background. It keeps going if the dashboard is closed.",
     }
     write_json(config["scan_control_path"], payload)
     return payload
@@ -203,7 +335,15 @@ def mark_scan_done(config: dict[str, Any], status: str, message: str = "") -> No
     )
     write_json(config["scan_control_path"], control)
     stop_path = Path(config["stop_request_path"])
-    if stop_path.exists() and status in {"complete", "complete_with_errors", "failed", "stopped_by_user"}:
+    if stop_path.exists() and status in {
+        "complete",
+        "complete_with_errors",
+        "failed",
+        "cancelled",
+        "stopped_by_user",
+        "interrupted",
+        "stale",
+    }:
         stop_path.unlink()
 
 

@@ -2,7 +2,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .paths import PROJECT_ROOT
+from .paths import (
+    BUNDLE_ROOT,
+    EXECUTABLE_DIR,
+    FROZEN,
+    PROJECT_ROOT,
+    ensure_packaged_test_data,
+)
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -26,6 +32,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "scan_recycle_bin": False,
     "follow_symlinks": False,
     "partial_hash_bytes": 4 * 1024 * 1024,
+    "full_hash_chunk_bytes": 4 * 1024 * 1024,
     "hash_progress_bytes": 16 * 1024 * 1024,
     "hash_commit_every_files": 500,
     "hash_algorithm": "sha256",
@@ -34,6 +41,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skip_files_above_mb": 0,
     "progress_stall_seconds": 45,
     "heartbeat_seconds": 5,
+    "parallel_drive_hashing": True,
+    "hash_threads_per_drive": 1,
+    "prevent_sleep_during_scan": True,
+    "max_skip_events": 5000,
+    "large_scan_warning_gb": 500,
+    "min_output_free_mb": 256,
     "large_file_threshold_mb": 500,
     "old_file_days": 365,
     "report_max_rows_per_sheet": 200000,
@@ -150,12 +163,19 @@ def _merge_config(user_config: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
-    candidate = Path(config_path) if config_path else PROJECT_ROOT / "config.json"
+    if config_path:
+        candidate = Path(config_path)
+    elif FROZEN and (EXECUTABLE_DIR / "config.json").exists():
+        candidate = EXECUTABLE_DIR / "config.json"
+    else:
+        candidate = PROJECT_ROOT / "config.json"
     if candidate.exists():
         raw = json.loads(candidate.read_text(encoding="utf-8"))
         config = _merge_config(raw)
     else:
-        example = PROJECT_ROOT / "config.example.json"
+        external_example = EXECUTABLE_DIR / "config.example.json"
+        bundled_example = BUNDLE_ROOT / "config.example.json"
+        example = external_example if external_example.exists() else bundled_example
         if example.exists():
             raw = json.loads(example.read_text(encoding="utf-8"))
             config = _merge_config(raw)
@@ -189,6 +209,8 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         expanded["excluded_path_fragments"] = [
             str(fragment).casefold() for fragment in expanded.get("excluded_path_fragments", [])
         ]
+    if FROZEN:
+        ensure_packaged_test_data(expanded)
     return expanded
 
 

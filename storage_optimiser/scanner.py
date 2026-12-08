@@ -3,7 +3,10 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import threading
 import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from fnmatch import fnmatchcase
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +16,8 @@ from .cache import StorageCache
 from .config import drive_for_path
 from .models import FileRecord
 from .paths import ensure_app_dirs
+from .preflight import snapshot_roots
+from .recovery import RecoveryAction, assess_recovery
 from .scan_control import stop_requested, write_json
 
 ProgressCallback = Callable[[dict], None]
@@ -31,6 +36,55 @@ DRIVE_TYPE_NAMES = {
 
 class ScanStopped(Exception):
     pass
+
+
+SCAN_STEPS = {
+    "indexing": (1, "Listing files"),
+    "partial_hash": (2, "Quick-checking same-size files"),
+    "full_hash": (3, "Comparing full file contents"),
+}
+SCAN_STEP_COUNT = len(SCAN_STEPS)
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def keep_system_awake(enabled: bool) -> None:
+    """Ask Windows not to sleep while a scan runs. Display may still turn off."""
+    if os.name != "nt":
+        return
+    try:
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if enabled else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        return
+
+
+class RateMeter:
+    """Recent throughput over a sliding window, so ETA follows current speed."""
+
+    def __init__(self, window_seconds: float = 90.0, min_span_seconds: float = 5.0):
+        self.window_seconds = window_seconds
+        self.min_span_seconds = min_span_seconds
+        self.samples: deque[tuple[float, float]] = deque()
+
+    def add(self, value: float, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if self.samples and now - self.samples[-1][0] < 0.5:
+            self.samples[-1] = (self.samples[-1][0], float(value))
+            return
+        self.samples.append((now, float(value)))
+        while len(self.samples) > 2 and now - self.samples[1][0] >= self.window_seconds:
+            self.samples.popleft()
+
+    def rate(self) -> float | None:
+        if len(self.samples) < 2:
+            return None
+        (start_time, start_value), (end_time, end_value) = self.samples[0], self.samples[-1]
+        span = end_time - start_time
+        if span < self.min_span_seconds:
+            return None
+        return max(0.0, (end_value - start_value) / span)
 
 
 def format_bytes(num: int | float) -> str:
@@ -79,21 +133,37 @@ def discover_windows_drives(include_network: bool = False) -> list[str]:
 def make_digest(algorithm: str = "sha256"):
     try:
         return hashlib.new(algorithm)
-    except (TypeError, ValueError):
-        return hashlib.sha256()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Unsupported hash algorithm: {algorithm}") from exc
 
 
-def partial_hash_file(path: str, size: int, chunk_size: int, algorithm: str = "sha256") -> str:
+def partial_hash_file(
+    path: str,
+    size: int,
+    chunk_size: int,
+    algorithm: str = "sha256",
+    stop_callback: Callable[[], None] | None = None,
+) -> str:
+    if chunk_size <= 0:
+        raise ValueError("Partial hash chunk size must be greater than zero")
     digest = make_digest(algorithm)
     with open(path, "rb") as handle:
         if size <= chunk_size * 3:
+            if stop_callback:
+                stop_callback()
             digest.update(handle.read())
         else:
+            if stop_callback:
+                stop_callback()
             digest.update(handle.read(chunk_size))
             middle = max(0, (size // 2) - (chunk_size // 2))
             handle.seek(middle)
+            if stop_callback:
+                stop_callback()
             digest.update(handle.read(chunk_size))
             handle.seek(max(0, size - chunk_size))
+            if stop_callback:
+                stop_callback()
             digest.update(handle.read(chunk_size))
     digest.update(str(size).encode("ascii"))
     return digest.hexdigest()
@@ -177,17 +247,59 @@ class StorageScanner:
         self.last_error_phase = ""
         self.last_error_message = ""
         self.largest_skipped_size = 0
-        self.pending_errors: list[tuple[int, str, str, str, str]] = []
+        self.pending_errors: list[tuple[int, str, str, str, str, str]] = []
         self.started_monotonic = 0.0
         self.started_at = ""
         self.last_emit_monotonic = 0.0
+        self.last_db_progress_monotonic = 0.0
+        self.last_db_phase = ""
+        self.visited_directories: set[tuple[int, int] | str] = set()
+        self.skip_events_recorded = 0
+        self.skip_events_suppressed = 0
+        self.recovery_note = ""
+        self.resumed_from_scan_id: int | None = None
+        self.stats: dict = {"files_scanned": 0, "bytes_scanned": 0}
+        self.step_phase = ""
+        self.step_total = 0
+        self.step_done = 0
+        self.step_rate = RateMeter()
+        self.inflight_bytes = 0
+        self.inflight_lock = threading.Lock()
+        self.active_files: dict[str, str] = {}
+        self.live_hash_counts: dict[tuple[int, str], int] = {}
+        self.last_stop_check_monotonic = 0.0
 
-    def scan(self, mode: str = "test", roots: list[str] | None = None) -> dict:
-        ensure_app_dirs()
+    def scan(
+        self,
+        mode: str = "test",
+        roots: list[str] | None = None,
+        recovery: str = "auto",
+    ) -> dict:
+        ensure_app_dirs(self.config)
         self.reset_runtime_state()
         roots = self.resolve_roots(mode, roots)
         self.total_root_used_bytes = self.estimate_roots_used(roots)
-        scan_id = self.cache.start_scan(mode, roots)
+        source_state_start = snapshot_roots(roots)
+        recovery_plan = assess_recovery(self.cache, mode, roots) if recovery != "restart" else None
+        if recovery == "resume" and (
+            recovery_plan is None or recovery_plan.action != RecoveryAction.RESUME
+        ):
+            raise RuntimeError("No compatible incomplete scan can be resumed. Use recovery=restart.")
+        resumed_from = (
+            recovery_plan.scan_id
+            if recovery_plan is not None and recovery_plan.action == RecoveryAction.RESUME
+            else None
+        )
+        recovery_note = recovery_plan.message if recovery_plan is not None else "New validation scan requested."
+        self.recovery_note = recovery_note
+        self.resumed_from_scan_id = resumed_from
+        scan_id = self.cache.start_scan(
+            mode,
+            roots,
+            source_state=source_state_start,
+            resumed_from_scan_id=resumed_from,
+            recovery_note=recovery_note,
+        )
         stats = {
             "scan_id": scan_id,
             "mode": mode,
@@ -199,6 +311,17 @@ class StorageScanner:
             "biggest_duplicate_group_bytes": 0,
             "errors": 0,
         }
+        self.stats = stats
+        if self.config.get("prevent_sleep_during_scan", True):
+            keep_system_awake(True)
+        try:
+            return self._run_scan(scan_id, mode, roots, stats)
+        finally:
+            if self.config.get("prevent_sleep_during_scan", True):
+                keep_system_awake(False)
+
+    def _run_scan(self, scan_id: int, mode: str, roots: list[str], stats: dict) -> dict:
+        self.begin_step("indexing", self.total_root_used_bytes)
         try:
             self.emit(
                 scan_id,
@@ -209,7 +332,6 @@ class StorageScanner:
                 files_scanned=0,
                 bytes_scanned=0,
                 root_used_bytes=self.total_root_used_bytes,
-                progress_ratio=0.0,
             )
             for root in roots:
                 self.raise_if_stopped()
@@ -217,6 +339,7 @@ class StorageScanner:
                 self.safe_commit(scan_id, "indexing")
             self.raise_if_stopped()
             self.hash_candidates(scan_id, mode, stats)
+            self.step_phase = ""
             self.emit(
                 scan_id,
                 mode,
@@ -237,26 +360,29 @@ class StorageScanner:
                 self.record_error(scan_id, self.current_file, "database", type(exc).__name__, str(exc))
             status = "complete_with_errors" if self.errors else "complete"
             stats.update(self.runtime_stats(stats))
-            self.cache.finish_scan(scan_id, stats, status)
+            self.cache.finish_scan(scan_id, stats, status, source_state=snapshot_roots(roots))
             self.emit(scan_id, mode, status, **self.progress_stats(stats), progress_ratio=1.0)
             return stats
         except KeyboardInterrupt:
             stats.update(self.runtime_stats(stats))
-            self.cache.finish_scan(scan_id, stats, "stopped_by_user")
-            self.emit(scan_id, mode, "stopped_by_user", **self.progress_stats(stats), progress_ratio=1.0)
+            stats["stopped"] = True
+            stats["cancelled"] = True
+            self.cache.finish_scan(scan_id, stats, "cancelled", source_state=snapshot_roots(roots))
+            self.emit(scan_id, mode, "cancelled", **self.progress_stats(stats), progress_ratio=1.0)
             raise
         except ScanStopped:
             stats.update(self.runtime_stats(stats))
             stats["stopped"] = True
+            stats["cancelled"] = True
             duplicate_stats = self.cache.duplicate_stats(scan_id)
             stats.update(duplicate_stats)
-            self.cache.finish_scan(scan_id, stats, "stopped_by_user")
-            self.emit(scan_id, mode, "stopped_by_user", **self.progress_stats(stats), progress_ratio=1.0)
+            self.cache.finish_scan(scan_id, stats, "cancelled", source_state=snapshot_roots(roots))
+            self.emit(scan_id, mode, "cancelled", **self.progress_stats(stats), progress_ratio=1.0)
             return stats
         except Exception as exc:
             self.record_error(scan_id, self.current_file, "fatal", type(exc).__name__, str(exc))
             stats.update(self.runtime_stats(stats))
-            self.cache.finish_scan(scan_id, stats, "failed")
+            self.cache.finish_scan(scan_id, stats, "failed", source_state=snapshot_roots(roots))
             self.emit(scan_id, mode, "failed", error=str(exc), **self.progress_stats(stats), progress_ratio=1.0)
             raise
 
@@ -280,6 +406,22 @@ class StorageScanner:
         self.started_monotonic = time.monotonic()
         self.started_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         self.last_emit_monotonic = 0.0
+        self.last_db_progress_monotonic = 0.0
+        self.last_db_phase = ""
+        self.visited_directories = set()
+        self.skip_events_recorded = 0
+        self.skip_events_suppressed = 0
+        self.recovery_note = ""
+        self.resumed_from_scan_id = None
+        self.stats = {"files_scanned": 0, "bytes_scanned": 0}
+        self.step_phase = ""
+        self.step_total = 0
+        self.step_done = 0
+        self.step_rate = RateMeter()
+        self.inflight_bytes = 0
+        self.active_files = {}
+        self.live_hash_counts = {}
+        self.last_stop_check_monotonic = 0.0
 
     def roots_for_mode(self, mode: str) -> list[str]:
         if mode == "test":
@@ -333,11 +475,12 @@ class StorageScanner:
     def skip_file_reason(self, entry: os.DirEntry, stat_result: os.stat_result) -> str | None:
         name = entry.name.casefold()
         path_text = normalize_path_text(entry.path).casefold()
-        if name in set(self.config.get("excluded_folder_names", [])):
-            return "Excluded system file"
-        for fragment in self.config.get("excluded_path_fragments", []):
-            if fragment and fragment in path_text:
-                return "Excluded path fragment"
+        if not self.config.get("include_system_folders", False):
+            if name in set(self.config.get("excluded_folder_names", [])):
+                return "Excluded system file"
+            for fragment in self.config.get("excluded_path_fragments", []):
+                if fragment and fragment in path_text:
+                    return "Excluded path fragment"
         for pattern in self.config.get("excluded_path_patterns", []):
             if pattern and fnmatchcase(path_text, str(pattern).casefold()):
                 return "Excluded path pattern"
@@ -360,25 +503,33 @@ class StorageScanner:
         if not root_path.exists():
             self.record_error(scan_id, root, "discovering", "MissingPath", "Path does not exist")
             return
+        try:
+            root_stat = os.lstat(path_for_io(str(root_path)))
+            root_attributes = int(getattr(root_stat, "st_file_attributes", 0) or 0)
+            if not self.config.get("follow_symlinks", False) and (
+                root_path.is_symlink() or root_attributes & FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                self.record_skip(scan_id, root, "discovering", "SkippedReparseRoot", "Root reparse point skipped by config")
+                return
+        except (OSError, UnicodeError, ValueError) as exc:
+            self.record_error(scan_id, root, "discovering", type(exc).__name__, str(exc))
+            return
         commit_every = max(1, int(self.config.get("commit_every_files", 250)))
         stack = [str(root_path)]
         while stack:
             self.raise_if_stopped()
             folder = stack.pop()
+            try:
+                identity = self.directory_identity(folder)
+            except (OSError, UnicodeError, ValueError) as exc:
+                self.record_error(scan_id, folder, "discovering", type(exc).__name__, str(exc))
+                continue
+            if identity in self.visited_directories:
+                self.record_skip(scan_id, folder, "discovering", "SkippedDirectoryLoop", "Directory target was already visited")
+                continue
+            self.visited_directories.add(identity)
             current_drive = drive_for_path(folder, self.config)
-            self.emit(
-                scan_id,
-                stats["mode"],
-                "indexing",
-                current_drive=current_drive,
-                current_folder=folder,
-                files_scanned=stats["files_scanned"],
-                bytes_scanned=stats["bytes_scanned"],
-                duplicate_groups_found=self.groups_found,
-                estimated_space_involved=self.estimated_space_involved,
-                root_used_bytes=self.total_root_used_bytes,
-                progress_ratio=self.scan_progress_ratio(stats),
-            )
+            self.maybe_emit_heartbeat(scan_id, stats["mode"], "indexing", stats, current_drive, folder)
             try:
                 with os.scandir(path_for_io(folder)) as entries:
                     for entry in entries:
@@ -386,17 +537,17 @@ class StorageScanner:
                         self.maybe_emit_heartbeat(scan_id, stats["mode"], "indexing", stats, current_drive, folder)
                         try:
                             if entry.is_symlink() and not self.config.get("follow_symlinks", False):
-                                self.record_error(scan_id, normalize_path_text(entry.path), "discovering", "SkippedSymlink", "Symlink skipped by config")
+                                self.record_skip(scan_id, normalize_path_text(entry.path), "discovering", "SkippedSymlink", "Symlink skipped by config")
                                 continue
                             entry_stat = entry.stat(follow_symlinks=False)
                             attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
                             if attributes & FILE_ATTRIBUTE_REPARSE_POINT and not self.config.get("follow_symlinks", False):
-                                self.record_error(scan_id, normalize_path_text(entry.path), "discovering", "SkippedReparsePoint", "Reparse point skipped by config")
+                                self.record_skip(scan_id, normalize_path_text(entry.path), "discovering", "SkippedReparsePoint", "Reparse point skipped by config")
                                 continue
                             if entry.is_dir(follow_symlinks=bool(self.config.get("follow_symlinks", False))):
                                 skip_reason = self.skip_dir_reason(entry)
                                 if skip_reason:
-                                    self.record_error(scan_id, normalize_path_text(entry.path), "discovering", "SkippedFolder", skip_reason)
+                                    self.record_skip(scan_id, normalize_path_text(entry.path), "discovering", "SkippedFolder", skip_reason)
                                     continue
                                 stack.append(normalize_path_text(entry.path))
                                 continue
@@ -405,12 +556,12 @@ class StorageScanner:
                             self.files_discovered += 1
                             self.current_file = normalize_path_text(entry.path)
                             if not self.should_scan_file(entry.path, stats["mode"]):
-                                self.record_error(scan_id, normalize_path_text(entry.path), "indexing", "SkippedExtension", "File extension skipped by scan mode")
+                                self.record_skip(scan_id, normalize_path_text(entry.path), "indexing", "SkippedExtension", "File extension skipped by scan mode")
                                 continue
                             stat = entry_stat
                             skip_reason = self.skip_file_reason(entry, stat)
                             if skip_reason:
-                                self.record_error(
+                                self.record_skip(
                                     scan_id,
                                     normalize_path_text(entry.path),
                                     "indexing",
@@ -420,8 +571,9 @@ class StorageScanner:
                                 )
                                 continue
                             path = str(Path(normalize_path_text(entry.path)))
+                            hash_algorithm = str(self.config.get("hash_algorithm", "sha256"))
                             partial_hash, full_hash = self.cache.cached_hashes(
-                                path, int(stat.st_size), int(stat.st_mtime_ns)
+                                path, int(stat.st_size), int(stat.st_mtime_ns), hash_algorithm
                             )
                             if partial_hash or full_hash:
                                 self.cache_hits += 1
@@ -439,6 +591,7 @@ class StorageScanner:
                                 modified_at=modified_at,
                                 partial_hash=partial_hash,
                                 full_hash=full_hash,
+                                hash_algorithm=hash_algorithm,
                                 hardlink_key=self.hardlink_key(stat),
                                 hardlink_count=int(getattr(stat, "st_nlink", 1) or 1),
                             )
@@ -448,142 +601,270 @@ class StorageScanner:
                             stats["bytes_scanned"] += int(stat.st_size)
                             if stats["files_scanned"] % commit_every == 0:
                                 self.safe_commit(scan_id, "indexing")
-                                self.emit(
-                                    scan_id,
-                                    stats["mode"],
-                                    "indexing",
-                                    current_drive=record.drive,
-                                    current_folder=record.folder,
-                                    files_scanned=stats["files_scanned"],
-                                    bytes_scanned=stats["bytes_scanned"],
-                                    duplicate_groups_found=self.groups_found,
-                                    estimated_space_involved=self.estimated_space_involved,
-                                    root_used_bytes=self.total_root_used_bytes,
-                                    progress_ratio=self.scan_progress_ratio(stats),
-                                )
                         except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
                             self.record_error(scan_id, entry.path, "indexing", type(exc).__name__, str(exc))
             except (OSError, UnicodeError, ValueError) as exc:
                 self.record_error(scan_id, folder, "discovering", type(exc).__name__, str(exc))
 
     def hash_candidates(self, scan_id: int, mode: str, stats: dict) -> None:
-        total = max(self.cache.candidate_size_count(scan_id), 1)
         chunk_size = int(self.config.get("partial_hash_bytes", 1024 * 1024))
-        hash_commit_every = max(1, int(self.config.get("hash_commit_every_files", 250)))
+        algorithm = str(self.config.get("hash_algorithm", "sha256"))
+
+        # Step 2: quick check (start, middle, end) of every file that shares its size with another.
         self.partial_hash_candidates = self.cache.candidate_file_count(scan_id)
+        self.begin_step("partial_hash", self.partial_hash_candidates)
+        self.heartbeat(scan_id, mode, "partial_hash", force=True, current_folder="Quick-checking same-size files")
 
-        for index, size in enumerate(self.cache.iter_candidate_sizes(scan_id), start=1):
-            self.raise_if_stopped()
-            self.emit(
-                scan_id,
-                mode,
-                "partial_hash",
-                current_drive="",
-                current_folder=f"size group {format_bytes(size)}",
-                files_scanned=stats["files_scanned"],
-                bytes_scanned=stats["bytes_scanned"],
-                duplicate_groups_found=self.groups_found,
-                estimated_space_involved=self.estimated_space_involved,
-                progress_current=index,
-                progress_total=total,
-                progress_ratio=min(0.80, 0.55 + (index / total) * 0.25),
-            )
-            processed = 0
-            for record in self.cache.iter_files_for_size(scan_id, size):
-                self.raise_if_stopped()
-                if record.partial_hash:
-                    continue
-                self.current_file = record.path
-                try:
-                    record.partial_hash = partial_hash_file(
-                        path_for_io(record.path),
-                        record.size,
-                        chunk_size,
-                        algorithm=str(self.config.get("hash_algorithm", "sha256")),
-                    )
-                    self.cache.update_hashes(record.path, partial_hash=record.partial_hash)
-                    self.files_hashed += 1
-                except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
-                    self.record_error(
-                        scan_id,
-                        record.path,
-                        "partial_hash",
-                        type(exc).__name__,
-                        str(exc),
-                        size=record.size,
-                    )
-                processed += 1
-                if processed % hash_commit_every == 0:
-                    self.safe_commit(scan_id, "partial_hash")
-            self.safe_commit(scan_id, "partial_hash")
+        def partial_jobs():
+            for size in self.cache.iter_candidate_sizes(scan_id):
+                for record in self.cache.iter_files_for_size(scan_id, size):
+                    yield record
 
-        self.full_hash_candidates = self.cache.partial_hash_candidate_file_count(scan_id)
+        def on_partial(record: FileRecord, result: tuple) -> None:
+            self.step_done += 1
+            if not self.apply_validation(scan_id, record, result, "partial_hash"):
+                return
+            status, exc, digest = result[0], result[1], result[3]
+            if status == "error":
+                self.record_error(scan_id, record.path, "partial_hash", type(exc).__name__, str(exc), size=record.size)
+            elif digest and digest != record.partial_hash:
+                self.cache.update_hashes(scan_id, record.path, partial_hash=digest)
+                self.files_hashed += 1
+
+        self.run_hash_jobs(
+            scan_id,
+            mode,
+            "partial_hash",
+            partial_jobs(),
+            lambda record, cancel: self.hash_worker("partial", record, chunk_size, algorithm, cancel),
+            on_partial,
+        )
+        self.safe_commit(scan_id, "partial_hash")
+
+        # Step 3: full content hash for files whose size and quick check both match.
+        full_files, full_bytes = self.cache.full_hash_work(scan_id)
+        self.full_hash_candidates = full_files
+        self.begin_step("full_hash", full_bytes)
+        self.heartbeat(scan_id, mode, "full_hash", force=True, current_folder="Comparing full file contents")
         full_hash_limit_mb = int(self.config.get("full_hash_max_mb", 0) or 0)
         full_hash_limit = full_hash_limit_mb * 1024 * 1024
         allow_large_full_hash = bool(self.config.get("full_hash_large_files", True))
-        hash_progress_bytes = int(self.config.get("hash_progress_bytes", 16 * 1024 * 1024))
+        full_chunk = max(1, int(self.config.get("full_hash_chunk_bytes", 4 * 1024 * 1024)))
 
-        for index, size in enumerate(self.cache.iter_candidate_sizes(scan_id), start=1):
-            for partial_hash in self.cache.iter_candidate_partial_hashes(scan_id, size):
-                processed = 0
-                for record in self.cache.iter_files_for_partial_hash(scan_id, size, partial_hash):
-                    self.raise_if_stopped()
-                    if record.full_hash:
-                        continue
-                    self.current_file = record.path
-                    if full_hash_limit and record.size > full_hash_limit and not allow_large_full_hash:
-                        self.record_error(
-                            scan_id,
-                            record.path,
-                            "full_hash",
-                            "SkippedLargeFile",
-                            f"Full hash skipped above configured {full_hash_limit_mb} MB limit",
-                            size=record.size,
-                        )
-                        continue
-                    try:
-                        base_ratio = min(0.98, 0.80 + (index / total) * 0.18)
-
-                        def emit_hash_progress(bytes_read: int, record=record, base_ratio=base_ratio) -> None:
-                            self.emit(
+        def full_jobs():
+            for size in self.cache.iter_candidate_sizes(scan_id):
+                for partial_hash in self.cache.iter_candidate_partial_hashes(scan_id, size):
+                    for record in self.cache.iter_files_for_partial_hash(scan_id, size, partial_hash):
+                        if (
+                            not record.full_hash
+                            and full_hash_limit
+                            and record.size > full_hash_limit
+                            and not allow_large_full_hash
+                        ):
+                            self.step_done += record.size
+                            self.record_skip(
                                 scan_id,
-                                mode,
+                                record.path,
                                 "full_hash",
-                                current_drive=record.drive,
-                                current_folder=record.folder,
-                                current_file=f"{record.filename} ({format_bytes(bytes_read)} of {format_bytes(record.size)})",
-                                files_scanned=stats["files_scanned"],
-                                bytes_scanned=stats["bytes_scanned"],
-                                duplicate_groups_found=self.groups_found,
-                                estimated_space_involved=self.estimated_space_involved,
-                                progress_current=index,
-                                progress_total=total,
-                                progress_ratio=base_ratio,
+                                "SkippedLargeFile",
+                                f"Full hash skipped above configured {full_hash_limit_mb} MB limit",
+                                size=record.size,
                             )
+                            continue
+                        yield record
 
-                        record.full_hash = full_hash_file(
-                            path_for_io(record.path),
-                            progress_callback=emit_hash_progress,
-                            stop_callback=self.raise_if_stopped,
-                            progress_bytes=hash_progress_bytes,
-                            progress_seconds=float(self.config.get("heartbeat_seconds", 5)),
-                            algorithm=str(self.config.get("hash_algorithm", "sha256")),
-                        )
-                        self.cache.update_hashes(record.path, full_hash=record.full_hash)
-                        self.files_hashed += 1
-                    except (OSError, UnicodeError, ValueError, sqlite3.Error) as exc:
-                        self.record_error(
-                            scan_id,
-                            record.path,
-                            "full_hash",
-                            type(exc).__name__,
-                            str(exc),
-                            size=record.size,
-                        )
+        def on_full(record: FileRecord, result: tuple) -> None:
+            if not record.full_hash:
+                with self.inflight_lock:
+                    self.inflight_bytes -= result[4]
+                self.step_done += record.size
+            if not self.apply_validation(scan_id, record, result, "full_hash"):
+                return
+            status, exc, _current, digest, _read = result
+            if status == "error":
+                self.record_error(scan_id, record.path, "full_hash", type(exc).__name__, str(exc), size=record.size)
+                return
+            if digest and digest != record.full_hash:
+                self.cache.update_hashes(scan_id, record.path, full_hash=digest)
+                self.files_hashed += 1
+            if digest:
+                self.count_live_duplicate(record.size, digest)
+
+        self.run_hash_jobs(
+            scan_id,
+            mode,
+            "full_hash",
+            full_jobs(),
+            lambda record, cancel: self.hash_worker("full", record, full_chunk, algorithm, cancel),
+            on_full,
+        )
+        self.safe_commit(scan_id, "full_hash")
+
+    def hash_worker(
+        self,
+        kind: str,
+        record: FileRecord,
+        chunk_size: int,
+        algorithm: str,
+        cancel: threading.Event,
+    ) -> tuple:
+        """Runs on a per-drive worker thread. Touches files only, never SQLite."""
+        drive_key = str(record.drive or "")
+        self.active_files[drive_key] = record.path
+        reported = 0
+
+        def check_cancel() -> None:
+            if cancel.is_set():
+                raise ScanStopped()
+
+        def on_bytes(bytes_read: int) -> None:
+            nonlocal reported
+            delta = bytes_read - reported
+            if delta > 0:
+                reported = bytes_read
+                with self.inflight_lock:
+                    self.inflight_bytes += delta
+
+        try:
+            check_cancel()
+            try:
+                current = os.stat(path_for_io(record.path), follow_symlinks=False)
+            except (OSError, UnicodeError, ValueError) as exc:
+                return ("missing", exc, None, None, reported)
+            if int(current.st_size) != record.size or int(current.st_mtime_ns) != record.mtime_ns:
+                return ("changed", None, current, None, reported)
+            existing = record.partial_hash if kind == "partial" else record.full_hash
+            if existing:
+                return ("ok", None, current, existing, reported)
+            try:
+                if kind == "partial":
+                    digest = partial_hash_file(
+                        path_for_io(record.path),
+                        record.size,
+                        chunk_size,
+                        algorithm=algorithm,
+                        stop_callback=check_cancel,
+                    )
+                else:
+                    digest = full_hash_file(
+                        path_for_io(record.path),
+                        chunk_size=chunk_size,
+                        progress_callback=on_bytes,
+                        stop_callback=check_cancel,
+                        progress_bytes=chunk_size,
+                        progress_seconds=1.0,
+                        algorithm=algorithm,
+                    )
+            except (OSError, UnicodeError, ValueError) as exc:
+                return ("error", exc, current, None, reported)
+            on_bytes(record.size)
+            return ("ok", None, current, digest, reported)
+        finally:
+            if self.active_files.get(drive_key) == record.path:
+                self.active_files.pop(drive_key, None)
+
+    def apply_validation(self, scan_id: int, record: FileRecord, result: tuple, phase: str) -> bool:
+        """Main thread: store what the worker found about the file before hashing it."""
+        status, exc, current = result[0], result[1], result[2]
+        if status == "missing":
+            self.record_error(scan_id, record.path, phase, type(exc).__name__, str(exc), size=record.size)
+            self.cache.remove_scan_file(scan_id, record.path)
+            return False
+        if status == "changed":
+            self.record_error(
+                scan_id,
+                record.path,
+                phase,
+                "FileChangedDuringScan",
+                "File size or modified time changed after indexing; row omitted from this scan.",
+                size=record.size,
+            )
+            self.cache.remove_scan_file(scan_id, record.path)
+            return False
+        record.hardlink_key = self.hardlink_key(current)
+        record.hardlink_count = int(getattr(current, "st_nlink", 1) or 1)
+        self.cache.update_hardlink(scan_id, record.path, record.hardlink_key, record.hardlink_count)
+        return True
+
+    def count_live_duplicate(self, size: int, digest: str) -> None:
+        key = (int(size), digest)
+        count = self.live_hash_counts.get(key, 0) + 1
+        self.live_hash_counts[key] = count
+        if count == 2:
+            self.groups_found += 1
+            self.estimated_space_involved += 2 * int(size)
+        elif count > 2:
+            self.estimated_space_involved += int(size)
+
+    def run_hash_jobs(
+        self,
+        scan_id: int,
+        mode: str,
+        phase: str,
+        records,
+        work: Callable[[FileRecord, threading.Event], tuple],
+        on_result: Callable[[FileRecord, tuple], None],
+    ) -> None:
+        """Hash records with one reader per drive, so two disks work at the same time.
+
+        Results are written to SQLite on this (main) thread only. A heartbeat is sent at
+        least every heartbeat_seconds, however small or large the files are.
+        """
+        parallel = bool(self.config.get("parallel_drive_hashing", True))
+        threads_per_drive = max(1, int(self.config.get("hash_threads_per_drive", 1)))
+        queue_per_drive = max(2, threads_per_drive * 4)
+        commit_every = max(1, int(self.config.get("hash_commit_every_files", 250)))
+        wait_seconds = min(1.0, max(0.05, float(self.config.get("heartbeat_seconds", 5)) / 2))
+        cancel = threading.Event()
+        executors: dict[str, ThreadPoolExecutor] = {}
+        in_flight: dict[Future, tuple[FileRecord, str]] = {}
+        per_drive: dict[str, int] = {}
+        processed = 0
+
+        def drain(timeout: float | None) -> None:
+            nonlocal processed
+            if in_flight:
+                done, _ = wait(list(in_flight), timeout=timeout, return_when=FIRST_COMPLETED)
+                for future in done:
+                    record, key = in_flight.pop(future)
+                    per_drive[key] -= 1
+                    result = future.result()
+                    self.current_file = record.path
+                    on_result(record, result)
                     processed += 1
-                    if processed % hash_commit_every == 0:
-                        self.safe_commit(scan_id, "full_hash")
-                self.safe_commit(scan_id, "full_hash")
+                    if processed % commit_every == 0:
+                        self.safe_commit(scan_id, phase)
+            self.raise_if_stopped()
+            self.heartbeat(scan_id, mode, phase)
+
+        try:
+            for record in records:
+                key = str(record.drive or "").upper() if parallel else "all"
+                executor = executors.get(key)
+                if executor is None:
+                    executor = ThreadPoolExecutor(
+                        max_workers=threads_per_drive,
+                        thread_name_prefix=f"hash-{key or 'drive'}",
+                    )
+                    executors[key] = executor
+                while per_drive.get(key, 0) >= queue_per_drive:
+                    drain(wait_seconds)
+                in_flight[executor.submit(work, record, cancel)] = (record, key)
+                per_drive[key] = per_drive.get(key, 0) + 1
+                drain(0)
+            while in_flight:
+                drain(wait_seconds)
+        except BaseException:
+            cancel.set()
+            for future in in_flight:
+                future.cancel()
+            raise
+        finally:
+            for executor in executors.values():
+                executor.shutdown(wait=True, cancel_futures=True)
+            self.active_files.clear()
+            with self.inflight_lock:
+                self.inflight_bytes = 0
 
     def record_error(
         self,
@@ -603,23 +884,79 @@ class StorageScanner:
         try:
             self.cache.add_error(scan_id, path, error_type, message, phase=phase)
         except sqlite3.Error:
-            self.pending_errors.append((scan_id, str(path), phase, error_type, str(message)))
+            self.pending_errors.append((scan_id, str(path), phase, error_type, str(message), "error"))
         if self.errors % 50 == 0:
             self.safe_commit(scan_id, "database")
 
+    def validate_candidate(self, scan_id: int, record: FileRecord, phase: str) -> bool:
+        try:
+            current = os.stat(path_for_io(record.path), follow_symlinks=False)
+        except (OSError, UnicodeError, ValueError) as exc:
+            self.record_error(
+                scan_id,
+                record.path,
+                phase,
+                type(exc).__name__,
+                str(exc),
+                size=record.size,
+            )
+            self.cache.remove_scan_file(scan_id, record.path)
+            return False
+        if int(current.st_size) != record.size or int(current.st_mtime_ns) != record.mtime_ns:
+            self.record_error(
+                scan_id,
+                record.path,
+                phase,
+                "FileChangedDuringScan",
+                "File size or modified time changed after indexing; row omitted from this scan.",
+                size=record.size,
+            )
+            self.cache.remove_scan_file(scan_id, record.path)
+            return False
+        record.hardlink_key = self.hardlink_key(current)
+        record.hardlink_count = int(getattr(current, "st_nlink", 1) or 1)
+        self.cache.update_hardlink(
+            scan_id,
+            record.path,
+            record.hardlink_key,
+            record.hardlink_count,
+        )
+        return True
+
+    def record_skip(
+        self,
+        scan_id: int,
+        path: str,
+        phase: str,
+        error_type: str,
+        message: str,
+        size: int = 0,
+    ) -> None:
+        self.files_skipped += 1
+        self.largest_skipped_size = max(self.largest_skipped_size, int(size or 0))
+        max_events = max(0, int(self.config.get("max_skip_events", 5000)))
+        if self.skip_events_recorded >= max_events:
+            self.skip_events_suppressed += 1
+            return
+        self.skip_events_recorded += 1
+        try:
+            self.cache.add_error(scan_id, path, error_type, message, phase=phase, severity="skipped")
+        except sqlite3.Error:
+            self.pending_errors.append((scan_id, str(path), phase, error_type, str(message), "skipped"))
+
     def flush_pending_errors(self) -> None:
         while self.pending_errors:
-            scan_id, path, phase, error_type, message = self.pending_errors[0]
+            scan_id, path, phase, error_type, message, severity = self.pending_errors[0]
             try:
-                self.cache.add_error(scan_id, path, error_type, message, phase=phase)
+                self.cache.add_error(scan_id, path, error_type, message, phase=phase, severity=severity)
             except sqlite3.Error:
                 return
             self.pending_errors.pop(0)
 
     def safe_commit(self, scan_id: int, phase: str) -> bool:
         try:
-            self.cache.commit()
             self.flush_pending_errors()
+            self.cache.commit()
             return True
         except sqlite3.Error as exc:
             self.record_error(scan_id, self.current_file, phase, type(exc).__name__, str(exc))
@@ -649,9 +986,46 @@ class StorageScanner:
             "duplicate_groups_found": fields.pop("duplicate_groups_found", 0),
             "estimated_space_involved": fields.pop("estimated_space_involved", 0),
             "progress_ratio": fields.pop("progress_ratio", None),
+            "skip_events_suppressed": fields.pop(
+                "skip_events_suppressed", self.skip_events_suppressed
+            ),
+            "recovery_note": fields.pop("recovery_note", self.recovery_note),
+            "resumed_from_scan_id": fields.pop(
+                "resumed_from_scan_id", self.resumed_from_scan_id
+            ),
+            "cache_hits": self.cache_hits,
+            "partial_hash_candidates": self.partial_hash_candidates,
+            "full_hash_candidates": self.full_hash_candidates,
+            "duration_seconds": max(0.0, time.monotonic() - self.started_monotonic),
+            "active_files": dict(self.active_files),
         }
+        if phase in SCAN_STEPS or phase == "discovering":
+            payload.update(self.step_fields())
         payload.update(fields)
         write_json(self.progress_path, payload)
+        db_interval = max(1.0, float(self.config.get("heartbeat_seconds", 5)))
+        now_monotonic = time.monotonic()
+        if phase != self.last_db_phase or now_monotonic - self.last_db_progress_monotonic >= db_interval:
+            try:
+                self.cache.update_scan_progress(scan_id, phase, payload)
+                self.last_db_progress_monotonic = now_monotonic
+                self.last_db_phase = phase
+            except sqlite3.Error as exc:
+                if self.last_error_phase != "progress_state":
+                    self.errors += 1
+                    self.last_error_path = str(self.cache.db_path)
+                    self.last_error_phase = "progress_state"
+                    self.last_error_message = str(exc)
+                    self.pending_errors.append(
+                        (
+                            scan_id,
+                            str(self.cache.db_path),
+                            "progress_state",
+                            type(exc).__name__,
+                            str(exc),
+                            "error",
+                        )
+                    )
         self.last_emit_monotonic = time.monotonic()
         if self.progress_callback:
             try:
@@ -668,22 +1042,80 @@ class StorageScanner:
         drive: str,
         folder: str,
     ) -> None:
+        self.heartbeat(scan_id, mode, phase, current_drive=drive, current_folder=folder)
+
+    def heartbeat(self, scan_id: int, mode: str, phase: str, force: bool = False, **fields) -> None:
         interval = max(1.0, float(self.config.get("heartbeat_seconds", 5)))
-        if time.monotonic() - self.last_emit_monotonic < interval:
+        if not force and time.monotonic() - self.last_emit_monotonic < interval:
             return
+        if "current_file" not in fields and self.active_files:
+            fields["current_file"] = " | ".join(
+                f"{drive}: {Path(path).name}" for drive, path in sorted(dict(self.active_files).items())
+            )
+        if "current_drive" not in fields and self.active_files:
+            fields["current_drive"] = ", ".join(sorted(dict(self.active_files)))
         self.emit(
             scan_id,
             mode,
             phase,
-            current_drive=drive,
-            current_folder=folder,
-            files_scanned=stats["files_scanned"],
-            bytes_scanned=stats["bytes_scanned"],
+            files_scanned=self.stats.get("files_scanned", 0),
+            bytes_scanned=self.stats.get("bytes_scanned", 0),
             duplicate_groups_found=self.groups_found,
             estimated_space_involved=self.estimated_space_involved,
             root_used_bytes=self.total_root_used_bytes,
-            progress_ratio=self.scan_progress_ratio(stats),
+            **fields,
         )
+
+    def begin_step(self, phase: str, total: int) -> None:
+        self.step_phase = phase
+        self.step_total = max(0, int(total or 0))
+        self.step_done = 0
+        self.step_rate = RateMeter()
+        with self.inflight_lock:
+            self.inflight_bytes = 0
+
+    def current_step_done(self) -> int:
+        if self.step_phase == "indexing":
+            return int(self.stats.get("bytes_scanned") or 0)
+        if self.step_phase == "full_hash":
+            with self.inflight_lock:
+                return self.step_done + max(0, self.inflight_bytes)
+        return self.step_done
+
+    def step_fields(self) -> dict:
+        if self.step_phase not in SCAN_STEPS:
+            return {}
+        number, label = SCAN_STEPS[self.step_phase]
+        done = self.current_step_done()
+        total = self.step_total
+        self.step_rate.add(done)
+        rate = self.step_rate.rate()
+        ratio = None
+        eta = None
+        if total > 0:
+            ratio = max(0.0, min(1.0, done / total))
+            if self.step_phase == "indexing":
+                # Used space includes system folders the scan skips, so never claim 100%.
+                ratio = min(ratio, 0.99)
+            remaining = max(0, total - done)
+            if remaining == 0:
+                eta = 0.0
+            elif rate:
+                eta = remaining / rate
+        elif self.step_phase != "indexing":
+            ratio = 1.0
+            eta = 0.0
+        return {
+            "step": number,
+            "step_count": SCAN_STEP_COUNT,
+            "step_label": label,
+            "step_unit": "files" if self.step_phase == "partial_hash" else "bytes",
+            "step_done": done,
+            "step_total": total,
+            "step_rate": rate,
+            "eta_seconds": eta,
+            "progress_ratio": ratio,
+        }
 
     def progress_stats(self, stats: dict) -> dict:
         data = {key: value for key, value in stats.items() if key not in {"scan_id", "mode"}}
@@ -711,12 +1143,17 @@ class StorageScanner:
             "last_error_phase": self.last_error_phase,
             "last_error_message": self.last_error_message,
             "largest_skipped_size": self.largest_skipped_size,
+            "skip_events_suppressed": self.skip_events_suppressed,
             "duration_seconds": elapsed,
             "avg_files_per_second": files_scanned / elapsed,
             "avg_megabytes_per_second": (bytes_scanned / (1024 * 1024)) / elapsed,
         }
 
     def raise_if_stopped(self) -> None:
+        now = time.monotonic()
+        if self.last_stop_check_monotonic and now - self.last_stop_check_monotonic < 0.25:
+            return
+        self.last_stop_check_monotonic = now
         if stop_requested(self.config):
             self.cache.commit()
             raise ScanStopped()
@@ -730,8 +1167,19 @@ class StorageScanner:
     @staticmethod
     def estimate_roots_used(roots: list[str]) -> int:
         total = 0
+        seen_anchors: set[str] = set()
         for root in roots:
             try:
+                normalized = normalize_path_text(str(root))
+                anchor = Path(normalized).anchor
+                is_drive_root = bool(anchor) and (
+                    normalized.rstrip("\\/").casefold()
+                    == anchor.rstrip("\\/").casefold()
+                )
+                anchor_key = anchor.casefold()
+                if not is_drive_root or anchor_key in seen_anchors:
+                    continue
+                seen_anchors.add(anchor_key)
                 total += int(shutil.disk_usage(root).used)
             except OSError:
                 continue
@@ -747,3 +1195,12 @@ class StorageScanner:
         if device is None or inode is None:
             return None
         return f"{device}:{inode}"
+
+    @staticmethod
+    def directory_identity(path: str) -> tuple[int, int] | str:
+        stat_result = os.stat(path_for_io(path), follow_symlinks=True)
+        device = int(getattr(stat_result, "st_dev", 0) or 0)
+        inode = int(getattr(stat_result, "st_ino", 0) or 0)
+        if device or inode:
+            return device, inode
+        return os.path.realpath(normalize_path_text(path)).casefold()
