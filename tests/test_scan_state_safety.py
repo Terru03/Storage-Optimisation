@@ -100,6 +100,31 @@ class ScanStateSafetyTests(unittest.TestCase):
             StorageCache(self.db)
         self.assertEqual(self.db.read_bytes(), before)
 
+    def test_unrelated_companion_beside_real_cache_is_preserved_before_any_open(self):
+        StorageCache(self.db).close()
+        before = self.db.read_bytes()
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                companion = Path(str(self.db) + suffix)
+                content = b"private data" * 50
+                companion.write_bytes(content)
+                self.assertTrue(run_preflight("test", self.roots, self.config).blocked)
+                for read_only in (True, False):
+                    with self.assertRaises(ValueError):
+                        StorageCache(self.db, read_only=read_only)
+                self.assertEqual(companion.read_bytes(), content)
+                self.assertEqual(self.db.read_bytes(), before)
+                companion.unlink()
+
+    def test_active_cache_allows_readers_before_and_after_wal_truncation(self):
+        with closing(StorageCache(self.db)) as writer:
+            scan_id = writer.start_scan("test", self.roots, source_state=snapshot_roots(self.roots))
+            for truncate in (False, True):
+                if truncate:
+                    writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                with closing(StorageCache(self.db, read_only=True)) as reader:
+                    self.assertEqual(reader.latest_running_scan_id(), scan_id)
+
     def test_recheck_after_initial_validation_preserves_changed_target(self):
         self.assertFalse(run_preflight("test", self.roots, self.config).blocked)
         self.progress.parent.mkdir()

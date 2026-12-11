@@ -163,6 +163,25 @@ def state_file_safe(path: Path, role: str) -> bool:
 SQLITE_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
+def _sqlite_companion(path: Path, suffix: str, info: os.stat_result) -> bool:
+    """Reject obvious collisions before even a read-only connection can touch SQLite state."""
+    if not plain_file(info):
+        return False
+    if suffix == "-shm":
+        # Never open and close SQLite's shared lock file independently. On
+        # Unix that can release locks belonging to other connections here.
+        return info.st_size > 0 and info.st_size % 32768 == 0 and Path(str(path) + "-wal").is_file()
+    if suffix == "-wal" and info.st_size == 0:
+        # TRUNCATE checkpoints can leave an empty WAL beside a live index.
+        return Path(str(path) + "-shm").is_file()
+    # https://sqlite.org/fileformat2.html (rollback journal and WAL headers)
+    with Path(str(path) + suffix).open("rb") as handle:
+        header = handle.read(8)
+    if suffix == "-wal":
+        return info.st_size >= 32 and int.from_bytes(header[:4], "big") in (0x377F0682, 0x377F0683)
+    return info.st_size >= 28 and header == bytes.fromhex("d9 d5 05 f9 20 a1 63 d7")
+
+
 def cache_path_error(path: Path) -> str | None:
     """Recognise legacy caches before allowing SQLite to change journal mode or tables."""
     try:
@@ -175,9 +194,10 @@ def cache_path_error(path: Path) -> str | None:
             companion = Path(str(path) + suffix)
             try:
                 info = companion.lstat()
+                recognised = existing is not None and _sqlite_companion(path, suffix, info)
             except FileNotFoundError:
                 continue
-            if existing is None or not plain_file(info):
+            if not recognised:
                 return f"Cannot safely use SQLite companion file {companion}. Choose a separate cache path."
         if existing is None:
             return None
