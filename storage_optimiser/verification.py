@@ -67,6 +67,8 @@ def verify_duplicate_group(
 
     if len(physical) < 2:
         return failed("All paths refer to the same physical file.")
+    if scan_freshness(scan)[0] != "current_at_check":
+        return failed("A source root changed or became unavailable during verification. Scan again.")
     return {
         "verified": True,
         "reason": "All files matched at the time of this check.",
