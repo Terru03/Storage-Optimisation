@@ -13,7 +13,7 @@ from storage_optimiser.analysis import enrich_files, human_bytes, path_uri
 from storage_optimiser.cache import StorageCache
 from storage_optimiser.config import load_config
 from storage_optimiser.paths import PROJECT_ROOT
-from storage_optimiser.preflight import Severity, run_preflight
+from storage_optimiser.preflight import Severity, run_preflight, scan_state_error
 from storage_optimiser.recovery import RecoveryAction, assess_recovery, scan_freshness
 from storage_optimiser.reports import export_csv_report, export_excel_report, export_scan_errors_csv
 from storage_optimiser.scan_control import read_log_tail, request_stop, scan_status, start_background_scan
@@ -532,6 +532,9 @@ def add_css() -> None:
             border: 1px solid rgba(106,163,124,.24);
             color: var(--text);
             line-height: 1.35;
+        }
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"] :is(p, li, span) {
+            color: inherit;
         }
         .stProgress > div > div > div > div {
             background-color: var(--accent) !important;
@@ -1323,12 +1326,17 @@ def diagnostics_rows(
         {"name": "Avg MB/sec", "value": f"{float((scan or {}).get('avg_megabytes_per_second') or 0):.2f}"},
         {"name": "Project drive free", "value": human_bytes(project_usage.free)},
     ]
+    for row in rows:
+        row["value"] = str(row["value"])
     return rows, errors[-20:]
 
 
 def main() -> None:
     add_css()
     config = load_config()
+    if issue := scan_state_error(config):
+        st.error(issue)
+        return
     status = scan_status(config)
 
     header_cache = StorageCache(config["database_path"])

@@ -43,6 +43,8 @@ The packaged app uses `%LOCALAPPDATA%\StorageOptimisation` instead. Set `STORAGE
 
 Original scanned files are opened only as needed for metadata and content hashing.
 
+Use separate paths for the database, progress file, scan control and stop request. Reserve the database's `-wal`, `-shm` and `-journal` paths for SQLite. If a check blocks a scan, preserve the existing files and select unused paths or restore a known cache and its matching state files. The app checks older caches and state files against their expected structure before reuse.
+
 ## Requirements
 
 - Windows 10 or Windows 11

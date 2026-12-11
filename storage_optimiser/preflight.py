@@ -3,6 +3,9 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
+import stat
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
@@ -107,8 +110,116 @@ def can_list_root(path: Path) -> tuple[bool, str]:
         return False, f"{type(exc).__name__}: {exc}"
 
 
+def plain_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    )
+
+
+def state_file_safe(path: Path, role: str) -> bool:
+    """Only replace app-owned files. Recognise existing unmarked releases by their schema."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not plain_file(info) or info.st_size > 1024 * 1024:
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    for key in ("pid", "scan_id"):
+        value = data.get(key)
+        if value is not None and (type(value) is not int or not 0 <= value < 2**63):
+            return False
+    if "storage_optimiser_state" in data:
+        label = "phase" if role == "progress_path" else "status"
+        return data["storage_optimiser_state"] == role and isinstance(data.get(label), str)
+    if role == "progress_path":
+        return (
+            isinstance(data.get("scan_id"), int)
+            and data.get("mode") in ("test", "full", "media_only", "backup_vs_portable")
+            and isinstance(data.get("phase"), str)
+            and "heartbeat_at" in data and "files_scanned" in data
+        )
+    return (
+        data.get("status") in (
+            "running", "stopping", "stalled", "blocked", "complete", "complete_with_errors",
+            "cancelled", "stopped_by_user", "interrupted", "failed", "stale",
+        )
+        and "updated_at" in data and "message" in data
+        and set(data) <= {
+            "status", "mode", "roots", "pid", "started_at", "updated_at", "message", "preflight", "log_path",
+        }
+    )
+
+
+SQLITE_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+def cache_path_error(path: Path) -> str | None:
+    """Recognise legacy caches before allowing SQLite to change journal mode or tables."""
+    try:
+        existing = None
+        try:
+            existing = path.lstat()
+        except FileNotFoundError:
+            pass
+        for suffix in SQLITE_SUFFIXES:
+            companion = Path(str(path) + suffix)
+            try:
+                info = companion.lstat()
+            except FileNotFoundError:
+                continue
+            if existing is None or not plain_file(info):
+                return f"Cannot safely use SQLite companion file {companion}. Choose a separate cache path."
+        if existing is None:
+            return None
+        if plain_file(existing) and existing.st_size:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                scans = {row[1] for row in db.execute("PRAGMA table_info(scans)")}
+                files = {row[1] for row in db.execute("PRAGMA table_info(files)")}
+                if {"id", "mode", "root_paths", "status"} <= scans and {"path", "size", "mtime_ns"} <= files:
+                    return None
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return f"Cannot inspect the scan database at {path}. {exc}"
+    return f"Cannot recognise a Storage Optimisation cache at {path}. Choose a separate cache path."
+
+
+def scan_state_error(config: dict[str, Any]) -> str | None:
+    """Guard against collisions even when neither destination exists yet."""
+    used: set[Path] = set()
+    for key in ("database_path", "progress_path", "scan_control_path", "stop_request_path"):
+        if not config.get(key):
+            continue
+        path = Path(config[key])
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return f"Cannot resolve {key} at {path}."
+        if resolved in used:
+            return f"Choose distinct scan state and database files. {key} overlaps another path at {path}."
+        used.add(resolved)
+        if key == "database_path":
+            used.update(Path(str(resolved) + suffix) for suffix in SQLITE_SUFFIXES)
+        if key in {"progress_path", "scan_control_path"} and not state_file_safe(path, key):
+            return f"Cannot safely replace {key} at {path}. Choose a separate app state file."
+    if config.get("database_path"):
+        return cache_path_error(Path(config["database_path"]))
+    return None
+
+
 def output_path_findings(config: dict[str, Any]) -> list[Finding]:
     findings: list[Finding] = []
+    issue = scan_state_error(config)
+    if issue:
+        findings.append(Finding(Severity.BLOCKING, "unsafe_scan_state", issue))
     targets = {
         "database": str(config.get("database_path") or "").strip(),
         "report": str(config.get("report_dir") or "").strip(),

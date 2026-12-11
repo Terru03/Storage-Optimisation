@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import FileRecord
+from .preflight import cache_path_error
 
 
 class StorageCache:
@@ -15,6 +16,8 @@ class StorageCache:
             self.conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
             self.conn.row_factory = sqlite3.Row
             return
+        if issue := cache_path_error(self.db_path):
+            raise ValueError(issue)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=5)
         self.conn.row_factory = sqlite3.Row

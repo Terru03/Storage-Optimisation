@@ -13,7 +13,7 @@ from pathlib import Path
 from .cache import StorageCache
 from .config import load_config
 from .reports import export_csv_report, export_excel_report
-from .preflight import format_preflight, run_preflight
+from .preflight import format_preflight, run_preflight, scan_state_error
 from .scanner import StorageScanner, format_bytes
 from .scan_control import clear_stop_request, mark_scan_done, scan_status
 
@@ -117,12 +117,13 @@ def main() -> None:
         return
 
     if args.command in {"scan", "preflight"}:
-        cache = StorageCache(config["database_path"])
-        try:
-            scanner = StorageScanner(config, cache, progress_callback=print_progress if args.command == "scan" else None)
-            resolved_roots = scanner.resolve_roots(args.mode, args.roots)
-        finally:
-            cache.close()
+        if args.command == "scan":
+            issue = scan_state_error(config)
+            if issue:
+                scan_parser.error(issue)
+        # Root resolution has no database work. Defer opening SQLite until preflight passes.
+        scanner = StorageScanner(config, None)
+        resolved_roots = scanner.resolve_roots(args.mode, args.roots)
         roots_for_check = args.roots if args.roots is not None else resolved_roots
         preflight = run_preflight(args.mode, roots_for_check, config)
         if args.command == "preflight":

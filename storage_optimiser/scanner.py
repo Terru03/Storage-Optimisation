@@ -17,7 +17,7 @@ from .cache import StorageCache
 from .config import drive_for_path
 from .models import FileRecord
 from .paths import ensure_app_dirs
-from .preflight import snapshot_roots
+from .preflight import scan_state_error, snapshot_roots
 from .recovery import RecoveryAction, assess_recovery
 from .scan_control import stop_requested, write_json
 
@@ -278,7 +278,7 @@ class StorageScanner:
     def __init__(
         self,
         config: dict,
-        cache: StorageCache,
+        cache: StorageCache | None,
         progress_callback: ProgressCallback | None = None,
     ):
         self.config = config
@@ -330,6 +330,11 @@ class StorageScanner:
         roots: list[str] | None = None,
         recovery: str = "auto",
     ) -> dict:
+        if self.cache is None:
+            raise ValueError("A storage cache is required to run a scan.")
+        issue = scan_state_error(self.config)
+        if issue:
+            raise ValueError(issue)
         ensure_app_dirs(self.config)
         self.reset_runtime_state()
         roots = self.resolve_roots(mode, roots)
