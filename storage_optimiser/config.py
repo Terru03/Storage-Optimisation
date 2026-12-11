@@ -162,7 +162,7 @@ def _merge_config(user_config: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+def load_config(config_path: str | Path | None = None, *, prepare_test_data: bool = True) -> dict[str, Any]:
     if config_path:
         candidate = Path(config_path)
     elif FROZEN and (EXECUTABLE_DIR / "config.json").exists():
@@ -209,7 +209,7 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         expanded["excluded_path_fragments"] = [
             str(fragment).casefold() for fragment in expanded.get("excluded_path_fragments", [])
         ]
-    if FROZEN:
+    if FROZEN and prepare_test_data:
         ensure_packaged_test_data(expanded)
     return expanded
 
@@ -232,7 +232,7 @@ def drive_for_path(path: str | Path, config: dict[str, Any]) -> str:
         text = text[4:]
     folded = text.casefold()
     for alias_root, drive in test_drive_aliases(config):
-        if folded == alias_root or folded.startswith(alias_root + "\\"):
+        if folded == alias_root or folded.startswith((alias_root + "\\", alias_root + "/")):
             return drive
     drive = Path(text).drive
     if drive:

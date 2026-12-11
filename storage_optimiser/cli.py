@@ -2,18 +2,20 @@ import argparse
 import faulthandler
 import json
 import os
+import sqlite3
 import sys
 import time
 import traceback
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 from .cache import StorageCache
 from .config import load_config
 from .reports import export_csv_report, export_excel_report
-from .preflight import format_preflight, run_preflight
+from .preflight import format_preflight, run_preflight, scan_state_error
 from .scanner import StorageScanner, format_bytes
-from .scan_control import mark_scan_done, scan_status
+from .scan_control import clear_stop_request, mark_scan_done, scan_status
 
 
 def main() -> None:
@@ -35,6 +37,7 @@ def main() -> None:
         help="Explicit scan root. Repeat for each selected root.",
     )
     scan_parser.add_argument("--report", action="store_true", help="Export Excel after scan")
+    scan_parser.add_argument("--background-worker", action="store_true", help=argparse.SUPPRESS)
     scan_parser.add_argument(
         "--recovery",
         choices=["auto", "resume", "restart"],
@@ -59,6 +62,11 @@ def main() -> None:
     status_parser = sub.add_parser("status", help="Show running, interrupted, cancelled, failed, stale, or complete state")
     status_parser.add_argument("--json", action="store_true", help="Print machine-readable status")
 
+    verify_parser = sub.add_parser("verify-group", help="Recheck one duplicate group against current files, read-only")
+    verify_parser.add_argument("--scan-id", type=int, required=True, help="Scan ID from the saved results")
+    verify_parser.add_argument("--full-hash", required=True, help="Full hexadecimal digest from the duplicate group")
+    verify_parser.add_argument("--size", type=int, required=True, help="Size of each file in bytes")
+
     export_parser = sub.add_parser("export", help="Export Excel and CSV reports")
     export_parser.add_argument("--scan-id", type=int, default=None)
     export_parser.add_argument("--output", default=None)
@@ -66,7 +74,31 @@ def main() -> None:
     export_parser.add_argument("--include-all-files", action="store_true", help="Include all_files.csv in CSV export")
 
     args = parser.parse_args()
-    config = load_config(args.config)
+    config = load_config(args.config, prepare_test_data=args.command != "verify-group")
+
+    if args.command == "verify-group":
+        from .verification import verify_duplicate_group
+
+        digest = args.full_hash.lower()
+        if not 0 < args.scan_id < 2**63 or not 0 <= args.size < 2**63:
+            verify_parser.error("Specify a positive scan ID and a non-negative file size within SQLite limits.")
+        if not digest or len(digest) % 2 or any(char not in "0123456789abcdef" for char in digest):
+            verify_parser.error("Supply the complete hexadecimal digest from the duplicate group.")
+        db_path = Path(config["database_path"])
+        if not db_path.is_file():
+            verify_parser.error(f"No scan database found at {db_path}")
+        try:
+            with closing(StorageCache(db_path, read_only=True)) as cache:
+                result = verify_duplicate_group(cache, args.scan_id, digest, args.size)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            verify_parser.error(f"Verification failed. {exc}")
+        if not result["verified"]:
+            print(safe_console_text(f"Unverified. {result['reason']}"), file=sys.stderr)
+            raise SystemExit(1)
+        print(f"Verified {len(result['paths'])} paths across {result['physical_files']} physical files.")
+        for path in result["paths"]:
+            print(safe_console_text(str(path)))
+        return
 
     if args.command == "status":
         status = scan_status(config)
@@ -85,12 +117,13 @@ def main() -> None:
         return
 
     if args.command in {"scan", "preflight"}:
-        cache = StorageCache(config["database_path"])
-        try:
-            scanner = StorageScanner(config, cache, progress_callback=print_progress if args.command == "scan" else None)
-            resolved_roots = scanner.resolve_roots(args.mode, args.roots)
-        finally:
-            cache.close()
+        if args.command == "scan":
+            issue = scan_state_error(config)
+            if issue:
+                scan_parser.error(issue)
+        # Root resolution has no database work. Defer opening SQLite until preflight passes.
+        scanner = StorageScanner(config, None)
+        resolved_roots = scanner.resolve_roots(args.mode, args.roots)
         roots_for_check = args.roots if args.roots is not None else resolved_roots
         preflight = run_preflight(args.mode, roots_for_check, config)
         if args.command == "preflight":
@@ -120,9 +153,9 @@ def main() -> None:
             # Background worker: stderr goes to the scan log, so a hard crash leaves a trace.
             faulthandler.enable()
             print(f"[{datetime.now().isoformat(timespec='seconds')}] Scan worker started, pid {os.getpid()}", flush=True)
-        stop_file = Path(config["stop_request_path"])
-        if stop_file.exists():
-            stop_file.unlink()
+        # The dashboard cleared the old marker before launch. A new one belongs to this worker.
+        if not args.background_worker and not clear_stop_request(config):
+            scan_parser.error(f"Could not safely clear the stop request at {config['stop_request_path']}. Check the configured path.")
         cache = StorageCache(config["database_path"])
         try:
             scanner = StorageScanner(config, cache, progress_callback=print_progress)

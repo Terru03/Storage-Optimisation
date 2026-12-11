@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import ctypes
 import time
@@ -10,8 +11,11 @@ from typing import Any
 
 from .config import load_config
 from .paths import FROZEN, PROJECT_ROOT, SOURCE_ROOT, ensure_app_dirs
-from .preflight import format_preflight, run_preflight
+from .preflight import format_preflight, plain_file, run_preflight, scan_state_error, state_file_safe
 from .runtime import cli_command
+
+
+STOP_REASON = "User requested stop from dashboard."
 
 
 def now_text() -> str:
@@ -23,19 +27,26 @@ def read_json(path: str | Path) -> dict[str, Any]:
     if not target.exists():
         return {}
     try:
-        return json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
 def write_json(path: str | Path, payload: dict[str, Any], retries: int = 5) -> bool:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    role = "progress_path" if "phase" in payload else "scan_control_path"
     tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+    created = False
     try:
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tmp.open("x", encoding="utf-8") as handle:
+            created = True
+            json.dump({**payload, "storage_optimiser_state": role}, handle, indent=2)
         for attempt in range(max(1, retries)):
             try:
+                if not state_file_safe(target, role):
+                    return False
                 tmp.replace(target)
                 return True
             except PermissionError:
@@ -49,7 +60,7 @@ def write_json(path: str | Path, payload: dict[str, Any], retries: int = 5) -> b
         return False
     finally:
         try:
-            if tmp.exists():
+            if created and tmp.exists():
                 tmp.unlink()
         except OSError:
             pass
@@ -80,22 +91,37 @@ def is_pid_running(pid: int | None) -> bool:
 
 def scan_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
     config = config or load_config()
+    issue = scan_state_error(config)
+    if issue:
+        return {"status": "blocked", "message": issue}
     control = read_json(config["scan_control_path"])
     progress = read_json(config["progress_path"])
     status = control.get("status") or progress.get("phase") or "idle"
     pid_running = is_pid_running(control.get("pid"))
+    # An interrupted worker can die after committing its SQLite row but before
+    # replacing the previous worker's terminal progress. Keep that row visible
+    # on subsequent dashboard refreshes as well.
     persisted_scan_id = progress.get("scan_id")
-    if not persisted_scan_id and config.get("database_path"):
+    if status == "interrupted" and (control.get("scan_id") or 0) > (persisted_scan_id or 0):
+        persisted_scan_id = control["scan_id"]
+        progress = {}
+    active = {"running", "stopping", "stalled"}
+    if (
+        not pid_running and (status in active or status == "idle")
+        and config.get("database_path") and Path(config["database_path"]).is_file()
+    ):
         from .cache import StorageCache
 
-        cache = StorageCache(config["database_path"])
+        cache = StorageCache(config["database_path"], read_only=True)
         try:
-            persisted_scan_id = cache.latest_running_scan_id()
+            running = cache.latest_running_scan_id()
+            if running and running > max(persisted_scan_id or 0, cache.latest_scan_id() or 0):
+                persisted_scan_id = running
+                progress = {}
+                status = "running"
         finally:
             cache.close()
-        if persisted_scan_id and status == "idle":
-            status = "running"
-    if status in {"running", "stopping", "stalled"} and not pid_running:
+    if status in active and not pid_running:
         terminal_phases = {
             "complete",
             "complete_with_errors",
@@ -120,6 +146,7 @@ def scan_status(config: dict[str, Any] | None = None) -> dict[str, Any]:
             control.update(
                 {
                     "status": "interrupted",
+                    "scan_id": persisted_scan_id,
                     "updated_at": now_text(),
                     "message": "Scan worker ended before completion. Resume validated cache or start a new validation scan.",
                 }
@@ -192,17 +219,35 @@ def worker_log_dir(config: dict[str, Any]) -> Path:
     return Path(anchor).parent / "logs"
 
 
+def _log_header(path: Path) -> bytes:
+    return f"Storage Optimisation worker log {path.name}\n".encode("ascii")
+
+
+def _worker_log(path: Path) -> bool:
+    if not re.fullmatch(r"scan-[0-9]{8}-[0-9]{6}-[0-9a-f]{32}\.log", path.name):
+        return False
+    try:
+        if not plain_file(path.lstat()):
+            return False
+        header = _log_header(path)
+        with path.open("rb") as handle:
+            return handle.read(len(header)) == header
+    except OSError:
+        return False
+
+
 def new_worker_log_path(config: dict[str, Any], keep: int = 20) -> Path:
     log_dir = worker_log_dir(config)
     log_dir.mkdir(parents=True, exist_ok=True)
-    old_logs = sorted(log_dir.glob("scan-*.log"))
+    old_logs = sorted(old for old in log_dir.glob("scan-*.log") if _worker_log(old))
     for old in old_logs[: max(0, len(old_logs) - (keep - 1))]:
         try:
-            old.unlink()
+            if _worker_log(old):
+                old.unlink()
         except OSError:
             pass
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return log_dir / f"scan-{stamp}.log"
+    return log_dir / f"scan-{stamp}-{uuid.uuid4().hex}.log"
 
 
 def read_log_tail(path: str | Path | None, max_lines: int = 40, max_bytes: int = 64 * 1024) -> str:
@@ -252,6 +297,9 @@ def start_background_scan(
     full_scan_confirmed: bool = False,
 ) -> dict[str, Any]:
     config = config or load_config()
+    issue = scan_state_error(config)
+    if issue:
+        return {"status": "blocked", "message": issue}
     ensure_app_dirs(config)
     existing = scan_status(config)
     if existing.get("status") in {"running", "stalled", "stopping"}:
@@ -279,16 +327,22 @@ def start_background_scan(
         }
         write_json(config["scan_control_path"], payload)
         return payload
-    stop_path = Path(config["stop_request_path"])
-    if stop_path.exists():
-        stop_path.unlink()
-    command = cli_command("scan", "--mode", mode, "--recovery", recovery)
+    if not clear_stop_request(config):
+        payload = {
+            "status": "blocked",
+            "updated_at": now_text(),
+            "message": f"Could not safely clear the stop request at {config['stop_request_path']}. Check the configured path.",
+        }
+        write_json(config["scan_control_path"], payload)
+        return payload
+    command = cli_command("scan", "--background-worker", "--mode", mode, "--recovery", recovery)
     if full_scan_confirmed:
         command.append("--confirm-full-scan")
     for root in roots:
         command.extend(["--root", root])
     log_path = new_worker_log_path(config)
-    with open(log_path, "ab", buffering=0) as log_handle:
+    with open(log_path, "xb", buffering=0) as log_handle:
+        log_handle.write(_log_header(log_path))
         log_handle.write(f"[{now_text()}] Starting: {subprocess.list2cmdline(command)}\n".encode("utf-8", "replace"))
         process = launch_detached(command, log_handle)
     payload = {
@@ -305,14 +359,54 @@ def start_background_scan(
     return payload
 
 
+def _owned_stop_request(path: Path) -> bool:
+    info = path.lstat()
+    if not plain_file(info) or info.st_size > 1024:
+        return False
+    payload = read_json(path)
+    if not isinstance(payload, dict) or set(payload) != {"requested_at", "reason"}:
+        return False
+    try:
+        stamp = datetime.fromisoformat(payload["requested_at"])
+    except (TypeError, ValueError):
+        return False
+    return stamp.tzinfo is not None and payload["reason"] == STOP_REASON
+
+
+def clear_stop_request(config: dict[str, Any]) -> bool:
+    """Only remove stop requests written by this app, including earlier versions."""
+    path = Path(config["stop_request_path"])
+    try:
+        if not _owned_stop_request(path):
+            return False
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def request_stop(config: dict[str, Any] | None = None) -> dict[str, Any]:
     config = config or load_config()
-    payload = {
-        "requested_at": now_text(),
-        "reason": "User requested stop from dashboard.",
-    }
-    write_json(config["stop_request_path"], payload)
+    issue = scan_state_error(config)
+    if issue:
+        return {"status": "blocked", "message": issue}
     control = read_json(config["scan_control_path"])
+    path = Path(config["stop_request_path"])
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                json.dump({"requested_at": now_text(), "reason": STOP_REASON}, handle)
+        except FileExistsError:
+            if not _owned_stop_request(path):
+                raise
+    except OSError:
+        control["message"] = f"Could not safely save a stop request at {path}. Check the configured path."
+        control.setdefault("status", "blocked")
+        write_json(config["scan_control_path"], control)
+        return control
     control.update(
         {
             "status": "stopping",
@@ -325,6 +419,8 @@ def request_stop(config: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def mark_scan_done(config: dict[str, Any], status: str, message: str = "") -> None:
+    if scan_state_error(config):
+        return
     control = read_json(config["scan_control_path"])
     control.update(
         {
@@ -334,8 +430,7 @@ def mark_scan_done(config: dict[str, Any], status: str, message: str = "") -> No
         }
     )
     write_json(config["scan_control_path"], control)
-    stop_path = Path(config["stop_request_path"])
-    if stop_path.exists() and status in {
+    if status in {
         "complete",
         "complete_with_errors",
         "failed",
@@ -344,7 +439,7 @@ def mark_scan_done(config: dict[str, Any], status: str, message: str = "") -> No
         "interrupted",
         "stale",
     }:
-        stop_path.unlink()
+        clear_stop_request(config)
 
 
 def stop_requested(config: dict[str, Any]) -> bool:

@@ -1,18 +1,76 @@
 import csv
+import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from openpyxl import load_workbook
 
 from storage_optimiser.analysis import path_uri
 from storage_optimiser.cache import StorageCache
+from storage_optimiser.launcher import smoke_config
 from storage_optimiser.reports import export_csv_report, export_excel_report
 from storage_optimiser.scanner import StorageScanner
 from tests.test_scanner_results import scanner_config
 
 
 class ReportTests(unittest.TestCase):
+    def test_one_row_excel_limit_is_applied_after_full_scan_classification(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            portable = root / "files" / "A_portable"
+            backup = root / "files" / "Z_backup"
+            portable.mkdir(parents=True)
+            backup.mkdir()
+            (portable / "archive.bin").write_bytes(b"matching content")
+            (backup / "copy.bin").write_bytes(b"matching content")
+            (portable / "missing.jpg").write_bytes(b"one copy")
+            (portable / "other.jpg").write_bytes(b"tiny")
+            config = smoke_config(root)
+            config["test_drive_aliases"] = {str(portable): "P", str(backup): "B"}
+            config["report_max_rows_per_sheet"] = 1
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            with closing(StorageCache(config["database_path"])) as cache:
+                scan_id = StorageScanner(config, cache).scan("test")["scan_id"]
+
+            output = export_excel_report(config_path, scan_id=scan_id)
+            with closing(load_workbook(output, read_only=True)) as workbook:
+                summary = dict(workbook["Summary"].values)
+                self.assertEqual(summary["Files on P also found on B"], 1)
+                self.assertEqual(summary["Files on P not found on B"], 2)
+                self.assertEqual(summary["Duplicate groups"], 1)
+                self.assertEqual(summary["Rows available for scan"], 4)
+                for sheet in workbook:
+                    if sheet.title != "Summary":
+                        self.assertLessEqual(sheet.max_row, 2, sheet.title)
+
+                def first_row(title):
+                    headers, values = workbook[title].values
+                    return dict(zip(headers, values))
+
+                group = first_row("Duplicate Group Summary")
+                self.assertEqual(group["File count"], 2)
+                self.assertEqual(group["Path count (includes hardlinks)"], 2)
+                self.assertEqual(group["Review bytes"], len(b"matching content"))
+                self.assertEqual(group["Drives"], "B, P")
+                self.assertIn(str(backup), group["Folders"])
+                for title in ("Duplicate Groups", "Files on P also found on B", "Top 100 Biggest Files"):
+                    row = first_row(title)
+                    self.assertEqual(row["Filename"], "archive.bin")
+                    self.assertEqual(row["Duplicate status"], "Duplicate")
+                    self.assertEqual(row["Duplicate group"], group["Duplicate group"])
+                    self.assertEqual(row["Matched drives"], "B, P")
+                    self.assertTrue(row["Exact duplicate exists on B:"])
+                    self.assertFalse(row["Only found on P:"])
+                    self.assertFalse(row["Duplicate only outside B:"])
+                for title in ("Files on P not found on B", "Files not found on B", "Google Takeout Review"):
+                    self.assertEqual(first_row(title)["Filename"], "missing.jpg")
+                self.assertEqual(first_row("Folder Size Summary")["File count"], 3)
+                self.assertEqual(first_row("Drive Summary")["File count"], 3)
+                self.assertEqual(first_row("Extension Summary")["File count"], 2)
+
     def test_path_uri_keeps_report_links_clickable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "ședință report.bin"

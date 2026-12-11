@@ -62,6 +62,28 @@ class PackagingTests(unittest.TestCase):
             2,
         )
 
+    def test_artifact_checker_catches_original_and_resolved_windows_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            artifact = root / "artifact"
+            artifact.mkdir()
+            source = root / "RUNNER~1" / "project"
+            resolved = root / "Runner Admin" / "project"
+            home = root / "UserHome"
+            (artifact / "short.txt").write_bytes(str(source).encode("utf-8"))
+            (artifact / "expanded.txt").write_bytes(resolved.as_posix().encode("utf-16-le"))
+            (artifact / "case.txt").write_bytes(str(home).encode("utf-8"))
+            with patch("tools.verify_artifact.Path.home", return_value=home), patch.object(
+                Path, "resolve", autospec=True, side_effect=lambda path: resolved if path == source else root / "userhome"
+            ):
+                failures = verify(artifact, source)
+
+        self.assertCountEqual(failures, [
+            "local machine path embedded: short.txt",
+            "local machine path embedded: expanded.txt",
+            "local machine path embedded: case.txt",
+        ])
+
     def test_packaged_test_data_copies_only_to_app_test_folder(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

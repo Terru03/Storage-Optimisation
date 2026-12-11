@@ -9,15 +9,16 @@ import pandas as pd
 import streamlit as st
 
 from storage_optimiser import __version__
-from storage_optimiser.analysis import enrich_files, human_bytes, path_uri
+from storage_optimiser.analysis import ReviewRules, human_bytes, path_uri
 from storage_optimiser.cache import StorageCache
 from storage_optimiser.config import load_config
 from storage_optimiser.paths import PROJECT_ROOT
-from storage_optimiser.preflight import Severity, run_preflight
+from storage_optimiser.preflight import Severity, run_preflight, scan_state_error
 from storage_optimiser.recovery import RecoveryAction, assess_recovery, scan_freshness
 from storage_optimiser.reports import export_csv_report, export_excel_report, export_scan_errors_csv
 from storage_optimiser.scan_control import read_log_tail, request_stop, scan_status, start_background_scan
 from storage_optimiser.scanner import StorageScanner, discover_windows_drive_details, discover_windows_drives
+from storage_optimiser.verification import verify_duplicate_group
 
 
 st.set_page_config(page_title="Storage Optimisation", layout="wide")
@@ -532,6 +533,9 @@ def add_css() -> None:
             color: var(--text);
             line-height: 1.35;
         }
+        [data-testid="stAlert"] [data-testid="stMarkdownContainer"] :is(p, li, span) {
+            color: inherit;
+        }
         .stProgress > div > div > div > div {
             background-color: var(--accent) !important;
         }
@@ -667,9 +671,14 @@ def add_size_text(rows: list[dict], source_key: str = "total_bytes", out_key: st
 def annotate_rows(cache: StorageCache, scan_id: int, rows: list[dict], config: dict) -> list[dict]:
     if not rows:
         return []
-    related = cache.related_rows_for_labels(scan_id, rows)
-    enriched, _ = enrich_files(related, config)
-    by_path = {row["path"]: row for row in enriched}
+    rules = ReviewRules(config)
+    by_path = {}
+    paths = list(dict.fromkeys(row["path"] for row in rows))
+    for row in cache.iter_report_files(scan_id, rules.backup_drive, paths):
+        rules.apply_classified(row)
+        row["file_url"] = path_uri(row["path"])
+        row["folder_url"] = path_uri(row["folder"])
+        by_path[row["path"]] = row
     return [by_path.get(row["path"], row) for row in rows]
 
 
@@ -1145,6 +1154,32 @@ def duplicate_groups_for_table(rows: list[dict]) -> list[dict]:
     return out
 
 
+def render_group_verification(cache: StorageCache, scan_id: int, groups: list[dict]) -> None:
+    if not groups:
+        return
+    st.caption("Before manual cleanup, re-read every file in a group. This check leaves files unchanged.")
+    index = st.selectbox(
+        "Duplicate group",
+        range(len(groups)),
+        format_func=lambda i: (
+            f"#{groups[i]['group_id']} · {groups[i]['sample_filename']} · "
+            f"{groups[i]['path_count']} paths · {groups[i]['file_size']} per file"
+        ),
+        key=f"verify_group_{scan_id}",
+    )
+    if st.button("Verify group now", key=f"verify_now_{scan_id}"):
+        group = groups[index]
+        with st.spinner("Reading files and comparing full hashes…"):
+            result = verify_duplicate_group(cache, scan_id, group["full_hash"], group["file_size_bytes"])
+        if result["verified"]:
+            st.success(f"{result['physical_files']} distinct files matched at the time of this check.")
+            st.code("\n".join(result["paths"]), language=None)
+            st.caption("Keep a separate backup. Matching content alone does not establish which copy to keep.")
+        else:
+            st.warning("Group could not be verified. Keep all copies and investigate.")
+            st.text(result["reason"])
+
+
 def folder_summary_for_table(rows: list[dict]) -> list[dict]:
     out = []
     for row in rows:
@@ -1186,16 +1221,6 @@ def load_scan_views(db_path: str, scan_id: int, version: str, config_json: str) 
     try:
         portable_drive = config["portable_drive"]
         backup_drive = config["backup_drive"]
-        large_not_b = annotate_rows(
-            cache,
-            scan_id,
-            cache.file_rows_filtered(
-                scan_id,
-                {"min_size": int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)},
-                limit=200,
-            ),
-            config,
-        )
         folder_rows = folder_summary_for_table(cache.folder_summary_rows(scan_id, limit=500))
         takeout_a = cache.file_rows_filtered(scan_id, {"search": "takeout"}, limit=300)
         takeout_b = cache.file_rows_filtered(
@@ -1204,27 +1229,30 @@ def load_scan_views(db_path: str, scan_id: int, version: str, config_json: str) 
             limit=300,
         )
         takeout_by_path = {row["path"]: row for row in [*takeout_a, *takeout_b]}
-        duplicate_groups = duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500))
+        # Classify the union once. Each view retains its own display order and limit.
+        views = {
+            "duplicate_rows": cache.duplicate_file_rows(scan_id, limit=500),
+            "p_on_b": cache.p_files_on_b_rows(scan_id, portable_drive, backup_drive),
+            "p_not_on_b": cache.p_files_not_on_b_rows(scan_id, portable_drive, backup_drive),
+            "old_editing": cache.old_editing_rows(scan_id, portable_drive, config.get("possible_old_editing_extensions", []), 200),
+            "large_not_b": cache.large_files_not_on_backup(
+                scan_id, backup_drive, int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)
+            ),
+            "takeout_rows": list(takeout_by_path.values()),
+            "top_files": cache.file_rows_filtered(scan_id, {}, limit=100),
+        }
+        rows = [row for view in views.values() for row in view]
+        labelled = {row["path"]: row for row in annotate_rows(cache, scan_id, rows, config)}
+        for name, view in views.items():
+            views[name] = [labelled[row["path"]] for row in view]
         return {
+            **views,
+            "duplicate_stats": cache.duplicate_stats(scan_id),
             "drive_summary": add_size_text(cache.drive_summary_rows(scan_id)),
             "extension_summary": add_size_text(cache.extension_summary_rows(scan_id)),
-            "duplicate_rows": annotate_rows(cache, scan_id, cache.duplicate_file_rows(scan_id, limit=500), config),
-            "duplicate_groups": duplicate_groups,
-            "p_on_b": annotate_rows(cache, scan_id, cache.p_files_on_b_rows(scan_id, portable_drive, backup_drive), config),
-            "p_not_on_b": annotate_rows(
-                cache, scan_id, cache.p_files_not_on_b_rows(scan_id, portable_drive, backup_drive), config
-            ),
-            "old_editing": annotate_rows(
-                cache,
-                scan_id,
-                cache.old_editing_rows(scan_id, portable_drive, config.get("possible_old_editing_extensions", []), 200),
-                config,
-            ),
-            "large_not_b": [row for row in large_not_b if not row.get("exact_duplicate_exists_on_b")],
+            "duplicate_groups": duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500)),
             "folder_rows": folder_rows,
             "duplicate_folder_rows": possible_duplicate_folder_rows(folder_rows),
-            "takeout_rows": annotate_rows(cache, scan_id, list(takeout_by_path.values()), config),
-            "top_files": annotate_rows(cache, scan_id, cache.file_rows_filtered(scan_id, {}, limit=100), config),
         }
     finally:
         cache.close()
@@ -1296,12 +1324,17 @@ def diagnostics_rows(
         {"name": "Avg MB/sec", "value": f"{float((scan or {}).get('avg_megabytes_per_second') or 0):.2f}"},
         {"name": "Project drive free", "value": human_bytes(project_usage.free)},
     ]
+    for row in rows:
+        row["value"] = str(row["value"])
     return rows, errors[-20:]
 
 
 def main() -> None:
     add_css()
     config = load_config()
+    if issue := scan_state_error(config):
+        st.error(issue)
+        return
     status = scan_status(config)
 
     header_cache = StorageCache(config["database_path"])
@@ -1445,12 +1478,13 @@ def main() -> None:
             st.warning("Latest result is incomplete. Run recovery or a new validation scan before storage decisions.")
         else:
             st.caption(f"Source freshness: {freshness}. {freshness_note}")
-        section_label("Storage Summary")
-        render_cards(scan_metrics)
-
         version = scan_version(scan_metrics)
         config_json = json.dumps(config, sort_keys=True, default=str)
         views = load_scan_views(config["database_path"], scan_id, version, config_json)
+        # Older scan summaries counted drive aliases as separate files.
+        scan_metrics.update(views["duplicate_stats"])
+        section_label("Storage Summary")
+        render_cards(scan_metrics)
         drive_summary = views["drive_summary"]
         drive_capacity = available_drive_rows(config, drive_summary)
         diagnostics, recent_errors = diagnostics_rows(config, cache, scan_id, drive_capacity, status)
@@ -1514,6 +1548,7 @@ def main() -> None:
             render_table("Duplicate groups sorted by wasted space", rows_to_df(views["duplicate_groups"]), [
                 "group_id", "file_count", "path_count", "file_size", "wasted_space", "involved_space", "drives", "sample_filename", "full_hash"
             ], 440)
+            render_group_verification(cache, scan_id, views["duplicate_groups"])
             render_table("Duplicate file rows", rows_to_df(duplicate_rows), FILE_COLUMNS, 460)
             render_table("Possible duplicate folders", rows_to_df(duplicate_folder_rows), [
                 "signature", "folder", "open_folder", "file_count", "total_size", "matching_folder_count"
