@@ -16,9 +16,10 @@ def _physical_key(alias: str = "") -> str:
 
 
 _PHYSICAL_COUNT = f"COUNT(DISTINCT {_physical_key()})"
+# Avoid scanning every same-size file once per displayed candidate.
 _BACKUP_MATCH = f"""
     EXISTS (
-        SELECT 1 FROM scan_files b
+        SELECT 1 FROM scan_files b INDEXED BY idx_scan_files_scan_full
         WHERE b.last_seen_scan_id = p.last_seen_scan_id
           AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
           AND {_physical_key("b.")} <> {_physical_key("p.")}
@@ -955,8 +956,24 @@ class StorageCache:
             for row in rows:
                 yield dict(row)
 
-    def iter_report_files(self, scan_id: int, backup_drive: str):
-        """Stream file classifications computed against the entire saved scan."""
+    def iter_report_files(self, scan_id: int, backup_drive: str, paths: list[str] | None = None):
+        """Classify files using all peers in the saved scan, even for a single dashboard page."""
+        selected = hash_filter = size_filter = name_filter = path_filter = ""
+        params = ()
+        if paths is not None:
+            # Limit the keys to aggregate, never the number of matching peers.
+            selected = """
+                selected AS (
+                    SELECT path, full_hash, size, casefold(filename) AS name
+                    FROM scan_files
+                    WHERE last_seen_scan_id = ? AND path IN (SELECT value FROM json_each(?))
+                ),
+            """
+            params = (scan_id, json.dumps(paths))
+            hash_filter = "AND full_hash IN (SELECT full_hash FROM selected)"
+            size_filter = "AND size IN (SELECT size FROM selected)"
+            name_filter = "AND casefold(filename) IN (SELECT name FROM selected)"
+            path_filter = "AND p.path IN (SELECT path FROM selected)"
         self.conn.create_function("casefold", 1, str.casefold)
         signature = "COALESCE(NULLIF(full_hash, ''), NULLIF(partial_hash, ''))"
         # If either endpoint differs from the current physical key, at least
@@ -964,12 +981,12 @@ class StorageCache:
         backup_key = f"CASE WHEN drive = ? THEN {_physical_key()} END"
         return self.iter_query_rows(
             f"""
-            WITH hashes AS (
+            WITH {selected} hashes AS (
                 SELECT full_hash, size, COUNT(*) AS path_count, {_PHYSICAL_COUNT} AS file_count,
                        JSON_GROUP_ARRAY(DISTINCT drive) AS drives,
                        MIN({backup_key}) AS first_backup, MAX({backup_key}) AS last_backup
                 FROM scan_files
-                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
+                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL {hash_filter}
                 GROUP BY full_hash, size
             ), ranked AS (
                 SELECT *, ROW_NUMBER() OVER (
@@ -977,11 +994,11 @@ class StorageCache:
                 ) AS group_rank
                 FROM hashes
             ), differing_sizes AS (
-                SELECT size FROM scan_files WHERE last_seen_scan_id = ?
+                SELECT size FROM scan_files WHERE last_seen_scan_id = ? {size_filter}
                 GROUP BY size HAVING MIN({signature}) <> MAX({signature})
             ), differing_names AS (
                 SELECT casefold(filename) AS name FROM scan_files
-                WHERE last_seen_scan_id = ? AND filename <> ''
+                WHERE last_seen_scan_id = ? AND filename <> '' {name_filter}
                 GROUP BY name HAVING MIN({signature}) <> MAX({signature})
             )
             SELECT p.*, r.file_count, r.path_count, r.drives,
@@ -993,10 +1010,10 @@ class StorageCache:
                    casefold(p.filename) IN (SELECT name FROM differing_names) AS same_filename_different_content
             FROM scan_files p
             LEFT JOIN ranked r ON r.full_hash = p.full_hash AND r.size = p.size
-            WHERE p.last_seen_scan_id = ?
+            WHERE p.last_seen_scan_id = ? {path_filter}
             ORDER BY p.size DESC, p.path
             """,
-            (backup_drive, backup_drive, scan_id, scan_id, scan_id, backup_drive, scan_id),
+            (*params, backup_drive, backup_drive, scan_id, scan_id, scan_id, backup_drive, scan_id),
         )
 
     def file_rows_filtered(
@@ -1066,38 +1083,6 @@ class StorageCache:
             clauses.append(f"extension IN ({','.join('?' for _ in extension_family)})")
             params.extend(extension_family)
         return " AND ".join(clauses), tuple(params)
-
-    def related_rows_for_labels(
-        self,
-        scan_id: int,
-        rows: list[dict[str, Any]],
-        limit: int = 5000,
-    ) -> list[dict[str, Any]]:
-        hashes = sorted({row["full_hash"] for row in rows if row.get("full_hash")})
-        names = sorted({row["filename"] for row in rows if row.get("filename")})
-        sizes = sorted({int(row["size"]) for row in rows if row.get("size") is not None})
-        clauses = ["path IN ({})".format(",".join("?" for _ in rows))]
-        params: list[Any] = [row["path"] for row in rows]
-        if hashes:
-            clauses.append(f"full_hash IN ({','.join('?' for _ in hashes)})")
-            params.extend(hashes)
-        if names:
-            clauses.append(f"filename IN ({','.join('?' for _ in names)})")
-            params.extend(names)
-        if sizes:
-            clauses.append(f"size IN ({','.join('?' for _ in sizes)})")
-            params.extend(sizes)
-        if not rows:
-            return []
-        query = f"""
-            SELECT *
-            FROM scan_files
-            WHERE last_seen_scan_id = ?
-              AND ({' OR '.join(clauses)})
-            LIMIT ?
-        """
-        out = self._execute(query, (scan_id, *params, int(limit))).fetchall()
-        return [dict(row) for row in out]
 
     def distinct_values(self, scan_id: int, column: str) -> list[str]:
         if column not in {"drive", "extension"}:
@@ -1247,6 +1232,20 @@ class StorageCache:
 
     def p_files_on_b_rows(self, scan_id: int, portable_drive: str, backup_drive: str, limit: int = 500) -> list[dict[str, Any]]:
         return list(self.iter_portable_files(scan_id, portable_drive, backup_drive, backed_up=True, limit=limit))
+
+    def large_files_not_on_backup(
+        self, scan_id: int, backup_drive: str, min_size: int, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        return list(self.iter_query_rows(
+            f"""
+            SELECT p.* FROM scan_files p
+            WHERE p.last_seen_scan_id = ? AND p.drive <> ? AND p.size >= ?
+              AND NOT {_BACKUP_MATCH}
+            ORDER BY p.size DESC, p.path
+            LIMIT ?
+            """,
+            (scan_id, backup_drive, min_size, backup_drive, limit),
+        ))
 
     def p_files_not_on_b_rows(self, scan_id: int, portable_drive: str, backup_drive: str, limit: int = 500) -> list[dict[str, Any]]:
         return list(self.iter_portable_files(scan_id, portable_drive, backup_drive, backed_up=False, limit=limit))

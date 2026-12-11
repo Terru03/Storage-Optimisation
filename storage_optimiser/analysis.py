@@ -1,3 +1,4 @@
+import json
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,11 +43,22 @@ class ReviewRules:
     """Apply the same review rules to in-memory and SQL-classified files."""
 
     def __init__(self, config: dict[str, Any]):
+        self.backup_drive = str(config.get("backup_drive", "B")).upper()
         self.portable_drive = str(config.get("portable_drive", "P")).upper()
         self.old_days = int(config.get("old_file_days", 365))
         self.large_bytes = int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)
         self.edit_exts = set(config.get("possible_old_editing_extensions", []))
         self.now = datetime.now(timezone.utc).astimezone()
+
+    def apply_classified(self, row: dict[str, Any]) -> None:
+        """Apply the same labels to saved scan rows in the dashboard and Excel."""
+        drives = sorted(json.loads(row.pop("drives") or "[]"))
+        row["member_drives"] = ", ".join(drives)
+        row["only_found_on_p"] = row["drive"] == self.portable_drive and (not drives or drives == [self.portable_drive])
+        row["duplicate_only_outside_b"] = bool(row["group_id"]) and self.backup_drive not in drives
+        for field in ("exact_duplicate_exists_on_b", "same_size_different_content", "same_filename_different_content"):
+            row[field] = bool(row[field])
+        self.apply(row)
 
     def apply(self, item: dict[str, Any]) -> None:
         size = int(item.get("size") or 0)

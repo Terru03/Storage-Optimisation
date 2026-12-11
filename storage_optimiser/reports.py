@@ -1,5 +1,4 @@
 import csv
-import json
 import os
 import stat
 import tempfile
@@ -144,20 +143,14 @@ def _excel_file_tables(
     for row in cache.iter_report_files(scan_id, backup):
         total += 1
         group_id = row["group_id"]
-        drives = sorted(json.loads(row.pop("drives") or "[]"))
-        row["member_drives"] = ", ".join(drives)
+        rules.apply_classified(row)
         on_portable = row["drive"] == portable
-        row["only_found_on_p"] = on_portable and (not drives or drives == [portable])
-        row["duplicate_only_outside_b"] = bool(group_id) and backup not in drives
-        for field in ("exact_duplicate_exists_on_b", "same_size_different_content", "same_filename_different_content"):
-            row[field] = bool(row[field])
         backed_up = row["exact_duplicate_exists_on_b"]
         if on_portable:
             if backed_up:
                 metrics["files_on_p_also_found_on_b"] += 1
             else:
                 metrics["files_on_p_not_found_on_b"] += 1
-        rules.apply(row)
 
         # Group ranks and counts include even the paths omitted from the detail sheets.
         if group_id and group_id <= limit:

@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from storage_optimiser import __version__
-from storage_optimiser.analysis import enrich_files, human_bytes, path_uri
+from storage_optimiser.analysis import ReviewRules, human_bytes, path_uri
 from storage_optimiser.cache import StorageCache
 from storage_optimiser.config import load_config
 from storage_optimiser.paths import PROJECT_ROOT
@@ -671,9 +671,14 @@ def add_size_text(rows: list[dict], source_key: str = "total_bytes", out_key: st
 def annotate_rows(cache: StorageCache, scan_id: int, rows: list[dict], config: dict) -> list[dict]:
     if not rows:
         return []
-    related = cache.related_rows_for_labels(scan_id, rows)
-    enriched, _ = enrich_files(related, config)
-    by_path = {row["path"]: row for row in enriched}
+    rules = ReviewRules(config)
+    by_path = {}
+    paths = list(dict.fromkeys(row["path"] for row in rows))
+    for row in cache.iter_report_files(scan_id, rules.backup_drive, paths):
+        rules.apply_classified(row)
+        row["file_url"] = path_uri(row["path"])
+        row["folder_url"] = path_uri(row["folder"])
+        by_path[row["path"]] = row
     return [by_path.get(row["path"], row) for row in rows]
 
 
@@ -1216,16 +1221,6 @@ def load_scan_views(db_path: str, scan_id: int, version: str, config_json: str) 
     try:
         portable_drive = config["portable_drive"]
         backup_drive = config["backup_drive"]
-        large_not_b = annotate_rows(
-            cache,
-            scan_id,
-            cache.file_rows_filtered(
-                scan_id,
-                {"min_size": int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)},
-                limit=200,
-            ),
-            config,
-        )
         folder_rows = folder_summary_for_table(cache.folder_summary_rows(scan_id, limit=500))
         takeout_a = cache.file_rows_filtered(scan_id, {"search": "takeout"}, limit=300)
         takeout_b = cache.file_rows_filtered(
@@ -1234,28 +1229,30 @@ def load_scan_views(db_path: str, scan_id: int, version: str, config_json: str) 
             limit=300,
         )
         takeout_by_path = {row["path"]: row for row in [*takeout_a, *takeout_b]}
-        duplicate_groups = duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500))
+        # Classify the union once. Each view retains its own display order and limit.
+        views = {
+            "duplicate_rows": cache.duplicate_file_rows(scan_id, limit=500),
+            "p_on_b": cache.p_files_on_b_rows(scan_id, portable_drive, backup_drive),
+            "p_not_on_b": cache.p_files_not_on_b_rows(scan_id, portable_drive, backup_drive),
+            "old_editing": cache.old_editing_rows(scan_id, portable_drive, config.get("possible_old_editing_extensions", []), 200),
+            "large_not_b": cache.large_files_not_on_backup(
+                scan_id, backup_drive, int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)
+            ),
+            "takeout_rows": list(takeout_by_path.values()),
+            "top_files": cache.file_rows_filtered(scan_id, {}, limit=100),
+        }
+        rows = [row for view in views.values() for row in view]
+        labelled = {row["path"]: row for row in annotate_rows(cache, scan_id, rows, config)}
+        for name, view in views.items():
+            views[name] = [labelled[row["path"]] for row in view]
         return {
+            **views,
             "duplicate_stats": cache.duplicate_stats(scan_id),
             "drive_summary": add_size_text(cache.drive_summary_rows(scan_id)),
             "extension_summary": add_size_text(cache.extension_summary_rows(scan_id)),
-            "duplicate_rows": annotate_rows(cache, scan_id, cache.duplicate_file_rows(scan_id, limit=500), config),
-            "duplicate_groups": duplicate_groups,
-            "p_on_b": annotate_rows(cache, scan_id, cache.p_files_on_b_rows(scan_id, portable_drive, backup_drive), config),
-            "p_not_on_b": annotate_rows(
-                cache, scan_id, cache.p_files_not_on_b_rows(scan_id, portable_drive, backup_drive), config
-            ),
-            "old_editing": annotate_rows(
-                cache,
-                scan_id,
-                cache.old_editing_rows(scan_id, portable_drive, config.get("possible_old_editing_extensions", []), 200),
-                config,
-            ),
-            "large_not_b": [row for row in large_not_b if not row.get("exact_duplicate_exists_on_b")],
+            "duplicate_groups": duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500)),
             "folder_rows": folder_rows,
             "duplicate_folder_rows": possible_duplicate_folder_rows(folder_rows),
-            "takeout_rows": annotate_rows(cache, scan_id, list(takeout_by_path.values()), config),
-            "top_files": annotate_rows(cache, scan_id, cache.file_rows_filtered(scan_id, {}, limit=100), config),
         }
     finally:
         cache.close()
