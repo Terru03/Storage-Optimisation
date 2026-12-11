@@ -295,7 +295,7 @@ Reports are written under `reports\` by default and can include:
 - folder-size summaries;
 - scan errors and skipped files.
 
-CSV output streams full result tables. Excel sheets are capped by `report_max_rows_per_sheet` (at most 200,000 rows) and the summary states how many rows were included. File names that start like a spreadsheet formula are made inert before export.
+CSV output streams full result tables. Excel uses the entire saved scan to check for separate backup copies, identify duplicates and calculate totals. Each detail sheet then displays up to `report_max_rows_per_sheet` rows (at most 200,000). A backup still counts when its path falls outside the displayed rows. The summary counts each displayed file path once across the file sheets. File names that start like a spreadsheet formula are made inert before export.
 
 Automatic exports use numbered names when a report already exists. Use a new filename for an explicit Excel or error CSV export. A custom CSV report folder must be new or empty and cannot be a symlink or junction. The exporter publishes `summary.csv` last. Treat a folder without it as incomplete and export again to a new folder. On non-Windows systems the output filesystem must support hard links.
 

@@ -1,4 +1,5 @@
 import csv
+import json
 import os
 import stat
 import tempfile
@@ -13,16 +14,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from .analysis import (
-    drive_summary,
-    duplicate_group_summary,
-    enrich_files,
-    extension_summary,
-    folder_summary,
-    google_takeout_rows,
-    human_bytes,
-    possible_duplicate_folders,
-)
+from .analysis import ReviewRules, duplicate_group_row, human_bytes, is_google_takeout_file, path_uri
 from .cache import StorageCache
 from .config import load_config
 from .recovery import scan_freshness
@@ -109,51 +101,15 @@ def collect_report_data(
             raise RuntimeError(f"Scan {scan_id} not found.")
         # Recalculate historical summaries without modifying the saved scan.
         scan.update(cache.duplicate_stats(scan_id))
-        rows = cache.file_rows_filtered(scan_id, limit=max_rows)
-        total_rows = cache.file_rows_count(scan_id)
+        metrics = basic_scan_metrics(scan, config)
+        metrics.update(backup_drive=config["backup_drive"], portable_drive=config["portable_drive"])
+        tables = _excel_file_tables(cache, scan_id, config, metrics, max_rows)
+        tables.update(_excel_size_tables(cache, scan_id, max_rows))
         errors = cache.error_rows(scan_id, limit=max_rows)
+        tables["Scan Errors"] = errors
         error_count = cache.error_count(scan_id)
-        p_on_b_count, p_not_on_b_count = cache.portable_backup_counts(
-            scan_id,
-            str(config.get("portable_drive", "P")),
-            str(config.get("backup_drive", "B")),
-        )
     finally:
         cache.close()
-
-    enriched, metrics = enrich_files(rows, config)
-    metrics.update(
-        {
-            "total_files": int(scan.get("files_scanned") or 0),
-            "total_size": int(scan.get("bytes_scanned") or 0),
-            "duplicate_groups": int(scan.get("duplicate_groups") or 0),
-            "duplicate_review_bytes": int(scan.get("duplicate_review_bytes") or 0),
-            "duplicate_involved_bytes": int(scan.get("duplicate_involved_bytes") or 0),
-            "biggest_duplicate_group_bytes": int(scan.get("biggest_duplicate_group_bytes") or 0),
-            "files_already_backed_up_on_b": p_on_b_count,
-            "files_on_p_also_found_on_b": p_on_b_count,
-            "files_on_p_not_found_on_b": p_not_on_b_count,
-            "report_rows_loaded": len(rows),
-            "report_rows_available": total_rows,
-        }
-    )
-    duplicate_rows = [row for row in enriched if row.get("duplicate_status") == "Duplicate"]
-    duplicate_groups = duplicate_group_summary(enriched)
-    p_on_b = [
-        row for row in enriched
-        if row.get("drive") == metrics["portable_drive"] and row.get("exact_duplicate_exists_on_b")
-    ]
-    p_not_on_b = [
-        row for row in enriched
-        if row.get("drive") == metrics["portable_drive"] and not row.get("exact_duplicate_exists_on_b")
-    ]
-    not_on_b = [
-        row for row in enriched
-        if row.get("drive") != metrics["backup_drive"] and not row.get("exact_duplicate_exists_on_b")
-    ]
-    large_files = [row for row in enriched if row.get("large_file")]
-    old_files = [row for row in enriched if int(row.get("age_days") or 0) >= metrics["old_file_days"]]
-    top_files = sorted(enriched, key=lambda row: int(row.get("size") or 0), reverse=True)[:100]
 
     return {
         "config": config,
@@ -163,24 +119,106 @@ def collect_report_data(
         "error_count": error_count,
         "metrics": metrics,
         "max_rows": max_rows,
-        "tables": {
-            "Duplicate Groups": duplicate_rows[:max_rows],
-            "Duplicate Group Summary": duplicate_groups[:max_rows],
-            "Files on P also found on B": p_on_b[:max_rows],
-            "Files on P not found on B": p_not_on_b[:max_rows],
-            "Files not found on B": not_on_b[:max_rows],
-            "Top 100 Biggest Files": top_files,
-            "Top 50 Biggest Folders": folder_summary(enriched)[:50],
-            "Possible Duplicate Folders": possible_duplicate_folders(enriched)[:max_rows],
-            "Google Takeout Review": google_takeout_rows(enriched)[:max_rows],
-            "Large Files": large_files[:max_rows],
-            "Old Files": old_files[:max_rows],
-            "Extension Summary": extension_summary(enriched),
-            "Drive Summary": drive_summary(enriched),
-            "Folder Size Summary": folder_summary(enriched)[:max_rows],
-            "Scan Errors": errors,
-        },
+        "tables": tables,
     }
+
+
+def _excel_file_tables(
+    cache: StorageCache, scan_id: int, config: dict[str, Any], metrics: dict[str, Any], limit: int
+) -> dict[str, list[dict[str, Any]]]:
+    portable, backup = config["portable_drive"], config["backup_drive"]
+    rules = ReviewRules(config)
+    tables: dict[str, list[dict[str, Any]]] = {
+        "Duplicate Groups": [],
+        "Files on P also found on B": [],
+        "Files on P not found on B": [],
+        "Files not found on B": [],
+        "Top 100 Biggest Files": [],
+        "Google Takeout Review": [],
+        "Large Files": [],
+        "Old Files": [],
+    }
+    groups: dict[int, dict[str, Any]] = {}
+    folders: dict[int, set[str]] = {}
+    loaded = total = 0
+    for row in cache.iter_report_files(scan_id, backup):
+        total += 1
+        group_id = row["group_id"]
+        drives = sorted(json.loads(row.pop("drives") or "[]"))
+        row["member_drives"] = ", ".join(drives)
+        on_portable = row["drive"] == portable
+        row["only_found_on_p"] = on_portable and (not drives or drives == [portable])
+        row["duplicate_only_outside_b"] = bool(group_id) and backup not in drives
+        for field in ("exact_duplicate_exists_on_b", "same_size_different_content", "same_filename_different_content"):
+            row[field] = bool(row[field])
+        backed_up = row["exact_duplicate_exists_on_b"]
+        if on_portable:
+            if backed_up:
+                metrics["files_on_p_also_found_on_b"] += 1
+            else:
+                metrics["files_on_p_not_found_on_b"] += 1
+        rules.apply(row)
+
+        # Group ranks and counts include even the paths omitted from the detail sheets.
+        if group_id and group_id <= limit:
+            if group_id not in groups:
+                folders[group_id] = set()
+                groups[group_id] = duplicate_group_row(
+                    row, row["file_count"], row["path_count"], row["member_drives"], set(), False
+                )
+            samples = folders[group_id]
+            samples.add(row["folder"])
+            if len(samples) > 6:
+                samples.remove(max(samples))
+            groups[group_id]["safe_to_review_manually"] |= row["safe_to_review_manually"]
+
+        # Share one row between sheets and resolve links only for displayed paths.
+        included = False
+        for title, matches in (
+            ("Duplicate Groups", bool(group_id)),
+            ("Files on P also found on B", on_portable and backed_up),
+            ("Files on P not found on B", on_portable and not backed_up),
+            ("Files not found on B", row["drive"] != backup and not backed_up),
+            ("Top 100 Biggest Files", total <= 100),
+            ("Google Takeout Review", is_google_takeout_file(row)),
+            ("Large Files", row["large_file"]),
+            ("Old Files", row["age_days"] >= rules.old_days),
+        ):
+            if matches and len(tables[title]) < limit:
+                tables[title].append(row)
+                included = True
+        if included:
+            loaded += 1
+            row["folder_url"] = path_uri(row["folder"])
+            row["file_url"] = path_uri(row["path"])
+
+    for group_id, group in groups.items():
+        group["folders"] = " | ".join(sorted(folders[group_id]))
+    tables["Duplicate Group Summary"] = [groups[key] for key in sorted(groups)]
+    metrics["files_already_backed_up_on_b"] = metrics["files_on_p_also_found_on_b"]
+    metrics["report_rows_loaded"] = loaded
+    metrics["report_rows_available"] = total
+    return tables
+
+
+def _excel_size_tables(cache: StorageCache, scan_id: int, limit: int) -> dict[str, list[dict[str, Any]]]:
+    tables = {
+        "Drive Summary": cache.drive_summary_rows(scan_id, limit),
+        "Extension Summary": cache.extension_summary_rows(scan_id, limit),
+        "Folder Size Summary": cache.folder_summary_rows(scan_id, limit),
+        "Possible Duplicate Folders": list(cache.possible_duplicate_folder_rows(scan_id, limit)),
+    }
+    for rows in tables.values():
+        for row in rows:
+            row["total_size"] = human_bytes(row["total_bytes"])
+            if "extension" in row:
+                row["extension"] = row["extension"] or "(none)"
+            if "folder" in row:
+                row["open_folder"] = path_uri(row["folder"])
+            if "matching_folder_count" in row:
+                row["signature"] = f"{row['file_count']} files / {row['total_size']}"
+    tables["Top 50 Biggest Folders"] = tables["Folder Size Summary"][:50]
+    return tables
 
 
 def _destinations(path: Path, automatic: bool) -> Iterable[Path]:

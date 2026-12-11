@@ -6,10 +6,12 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from openpyxl import load_workbook
+
 from storage_optimiser.analysis import enrich_files
 from storage_optimiser.cache import StorageCache
 from storage_optimiser.launcher import smoke_config
-from storage_optimiser.reports import collect_report_data, export_csv_report
+from storage_optimiser.reports import collect_report_data, export_csv_report, export_excel_report
 from storage_optimiser.scanner import StorageScanner
 
 
@@ -96,3 +98,21 @@ class BackupIdentityTests(unittest.TestCase):
             self.assertEqual(metrics["duplicate_groups"], 1)
             matches = {row["drive"]: row["exact_duplicate_exists_on_b"] for row in rows}
             self.assertEqual(matches, {"B": False, "P": False, "TEST": True})
+
+        self.config["report_max_rows_per_sheet"] = 1
+        self.config_file.write_text(json.dumps(self.config), encoding="utf-8")
+        output = export_excel_report(self.config_file, scan_id=scan_id)
+        with closing(load_workbook(output, read_only=True)) as workbook:
+            self.assertEqual(workbook["Files on P also found on B"].max_row, 1)
+            headers, values = workbook["Files on P not found on B"].values
+            portable = dict(zip(headers, values))
+            self.assertEqual(portable["Filename"], "archive.bin")
+            self.assertEqual(portable["Duplicate status"], "Duplicate")
+            self.assertFalse(portable["Exact duplicate exists on B:"])
+            self.assertTrue(portable["Hardlinked file"])
+            headers, values = workbook["Duplicate Group Summary"].values
+            group = dict(zip(headers, values))
+            self.assertEqual(group["File count"], 2)
+            self.assertEqual(group["Path count (includes hardlinks)"], 3)
+            self.assertEqual(group["Review bytes"], self.source.stat().st_size)
+            self.assertEqual(group["Drives"], "B, P, TEST")

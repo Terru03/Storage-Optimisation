@@ -955,6 +955,50 @@ class StorageCache:
             for row in rows:
                 yield dict(row)
 
+    def iter_report_files(self, scan_id: int, backup_drive: str):
+        """Stream file classifications computed against the entire saved scan."""
+        self.conn.create_function("casefold", 1, str.casefold)
+        signature = "COALESCE(NULLIF(full_hash, ''), NULLIF(partial_hash, ''))"
+        # If either endpoint differs from the current physical key, at least
+        # one separate backup exists. Avoid looking up each file's peers again.
+        backup_key = f"CASE WHEN drive = ? THEN {_physical_key()} END"
+        return self.iter_query_rows(
+            f"""
+            WITH hashes AS (
+                SELECT full_hash, size, COUNT(*) AS path_count, {_PHYSICAL_COUNT} AS file_count,
+                       JSON_GROUP_ARRAY(DISTINCT drive) AS drives,
+                       MIN({backup_key}) AS first_backup, MAX({backup_key}) AS last_backup
+                FROM scan_files
+                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
+                GROUP BY full_hash, size
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    ORDER BY (file_count > 1) DESC, (file_count - 1) * size DESC, full_hash, size
+                ) AS group_rank
+                FROM hashes
+            ), differing_sizes AS (
+                SELECT size FROM scan_files WHERE last_seen_scan_id = ?
+                GROUP BY size HAVING MIN({signature}) <> MAX({signature})
+            ), differing_names AS (
+                SELECT casefold(filename) AS name FROM scan_files
+                WHERE last_seen_scan_id = ? AND filename <> ''
+                GROUP BY name HAVING MIN({signature}) <> MAX({signature})
+            )
+            SELECT p.*, r.file_count, r.path_count, r.drives,
+                   CASE WHEN r.file_count > 1 THEN r.group_rank ELSE '' END AS group_id,
+                   p.drive <> ? AND r.first_backup IS NOT NULL AND
+                       (r.first_backup <> {_physical_key("p.")} OR r.last_backup <> {_physical_key("p.")})
+                       AS exact_duplicate_exists_on_b,
+                   p.size IN (SELECT size FROM differing_sizes) AS same_size_different_content,
+                   casefold(p.filename) IN (SELECT name FROM differing_names) AS same_filename_different_content
+            FROM scan_files p
+            LEFT JOIN ranked r ON r.full_hash = p.full_hash AND r.size = p.size
+            WHERE p.last_seen_scan_id = ?
+            ORDER BY p.size DESC, p.path
+            """,
+            (backup_drive, backup_drive, scan_id, scan_id, scan_id, backup_drive, scan_id),
+        )
+
     def file_rows_filtered(
         self,
         scan_id: int,
@@ -1069,30 +1113,31 @@ class StorageCache:
         ).fetchall()
         return [str(row["value"] or "") for row in rows]
 
-    def drive_summary_rows(self, scan_id: int) -> list[dict[str, Any]]:
+    def drive_summary_rows(self, scan_id: int, limit: int = -1) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
             SELECT drive, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes
             FROM scan_files
             WHERE last_seen_scan_id = ?
             GROUP BY drive
-            ORDER BY total_bytes DESC
+            ORDER BY total_bytes DESC, drive
+            LIMIT ?
             """,
-            (scan_id,),
+            (scan_id, int(limit)),
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def extension_summary_rows(self, scan_id: int) -> list[dict[str, Any]]:
+    def extension_summary_rows(self, scan_id: int, limit: int = 500) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             """
             SELECT extension, COUNT(*) AS file_count, COALESCE(SUM(size), 0) AS total_bytes
             FROM scan_files
             WHERE last_seen_scan_id = ?
             GROUP BY extension
-            ORDER BY total_bytes DESC
-            LIMIT 500
+            ORDER BY total_bytes DESC, extension
+            LIMIT ?
             """,
-            (scan_id,),
+            (scan_id, int(limit)),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -1109,6 +1154,23 @@ class StorageCache:
             (scan_id, int(limit)),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def possible_duplicate_folder_rows(self, scan_id: int, limit: int):
+        return self.iter_query_rows(
+            """
+            WITH folders AS (
+                SELECT folder, COUNT(*) AS file_count, SUM(size) AS total_bytes
+                FROM scan_files WHERE last_seen_scan_id = ? GROUP BY folder
+            ), matches AS (
+                SELECT *, COUNT(*) OVER (PARTITION BY file_count, total_bytes) AS matching_folder_count
+                FROM folders
+            )
+            SELECT * FROM matches WHERE matching_folder_count > 1
+            ORDER BY total_bytes DESC, file_count DESC, folder
+            LIMIT ?
+            """,
+            (scan_id, int(limit)),
+        )
 
     def iter_duplicate_groups(self, scan_id: int, limit: int = -1):
         return self.iter_query_rows(
