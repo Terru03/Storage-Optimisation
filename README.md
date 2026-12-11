@@ -203,9 +203,21 @@ The scanner avoids full-hashing every file unnecessarily.
 4. Full-hash only files that still match after the partial hash.
 5. Group matching full hashes as exact duplicate candidates.
 
-SHA-256 is the default hashing algorithm. Cached hashes are reused when path, size, and modification time have not changed. A file that changes between indexing and hashing is left out of that scan's results rather than matched on stale data. Hardlinks are not counted as extra reclaimable space.
+SHA-256 is the default hashing algorithm. Cache reuse requires the same path, file identity, size, modification time and algorithm. Older caches without file identities are refreshed as files are scanned. Changing `partial_hash_bytes` refreshes the samples. Matching full hashes can still be reused unless the new samples disagree. The scanner checks files again after reading them and omits changed or unreadable candidates. Hardlinks do not count as additional reclaimable space.
 
 This identifies exact byte-for-byte matches. It does not attempt perceptual photo/video similarity detection.
+
+## Verify a duplicate group before manual cleanup
+
+A scan is a snapshot. An in-place edit that preserves timestamps can escape a metadata check, especially on Windows. On the **Duplicates** tab, select a group and choose **Verify group now**. The check reads every member again, even when the group extends beyond the displayed rows. It compares full digests with the saved result, checks current SHA-256 equality, and confirms at least two distinct physical files. Large groups may take time to read.
+
+For the CLI, use the saved scan ID and the group's full digest and per-file size in bytes from `duplicate_groups.csv`. Replace the example values and `FULL_DIGEST` with your own.
+
+~~~bat
+python -m storage_optimiser.cli verify-group --scan-id 7 --full-hash FULL_DIGEST --size 1048576
+~~~
+
+Verification returns a non-zero exit code for an unverified group. Missing or changed files, stale sources and interrupted scans require investigation. A successful check records no permanent approval. Keep an independent backup and decide which copies you need. The check never modifies or removes scanned files.
 
 ## Progress and long scans
 
@@ -225,7 +237,7 @@ The scanner reports a heartbeat at least every few seconds. If none arrives for 
 
 **Stop Scan** asks the worker to stop after the current file or hash chunk. Work done so far is saved and the scan is marked `cancelled`.
 
-If the worker dies (crash, forced close, or restart), the next status check marks the scan `interrupted`. Starting the same scan again resumes it by default (`--recovery auto`): roots are listed again and saved hashes are reused only when path, size, modified time, and hash algorithm still match. If a source drive changed identity, the old result is marked `stale` and is not trusted as current.
+If the worker dies, the next status check marks the scan `interrupted`. Starting the same scan again with `--recovery auto` checks the latest matching scan, lists the roots again and validates cached work. If an interrupted scan's source changes, the previous result becomes `stale` and the new scan bypasses cached hashes. Use `--recovery restart` to force fresh hashing of all candidates.
 
 ```bat
 python -m storage_optimiser.cli status
@@ -233,10 +245,10 @@ python -m storage_optimiser.cli scan --mode test --recovery resume
 python -m storage_optimiser.cli scan --mode test --recovery restart
 ```
 
-Each background scan writes a log (the last 20 are kept):
+Each background scan writes a uniquely named log. Rotation keeps the last 20 recognised logs and preserves older, unmarked logs. An unrelated file at the configured stop request path blocks a new scan and remains untouched.
 
 ```text
-data\logs\scan-YYYYMMDD-HHMMSS.log
+data\logs\scan-YYYYMMDD-HHMMSS-<id>.log
 ```
 
 The log contains the preflight result, one progress line per minute, and the full error trace if the worker crashes. The dashboard shows its last lines when a scan fails or is interrupted.

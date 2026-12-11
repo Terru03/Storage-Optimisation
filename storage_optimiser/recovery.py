@@ -79,17 +79,18 @@ def assess_recovery(cache: StorageCache, mode: str, roots: list[str]) -> Recover
     scan_id = int(row["id"])
     old_state = decode_state(row.get("source_state_start"))
     current_state = snapshot_roots(roots)
-    if old_state and source_states_match(old_state, current_state):
+    if row["status"] != "stale" and old_state and source_states_match(old_state, current_state):
         return RecoveryPlan(
             RecoveryAction.RESUME,
             scan_id,
-            "Matching incomplete scan found. New run will re-list roots and reuse only hashes whose path, size, time, and algorithm still match.",
+            "Matching incomplete scan found. The scanner will re-list roots, validate file identities and refresh outdated samples.",
         )
-    cache.mark_scan_status(
-        scan_id,
-        "stale",
-        "Incomplete scan source changed or became unavailable. Start a new validation scan.",
-    )
+    if row["status"] != "stale":
+        cache.mark_scan_status(
+            scan_id,
+            "stale",
+            "Incomplete scan source changed or became unavailable. Start a new validation scan.",
+        )
     return RecoveryPlan(
         RecoveryAction.RESTART_VALIDATE,
         scan_id,

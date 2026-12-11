@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import stat as stat_mode
 import threading
 import time
 from collections import deque
@@ -35,6 +36,10 @@ DRIVE_TYPE_NAMES = {
 
 
 class ScanStopped(Exception):
+    pass
+
+
+class FileChangedDuringScan(OSError):
     pass
 
 
@@ -143,28 +148,30 @@ def partial_hash_file(
     chunk_size: int,
     algorithm: str = "sha256",
     stop_callback: Callable[[], None] | None = None,
+    expected: os.stat_result | None = None,
 ) -> str:
     if chunk_size <= 0:
         raise ValueError("Partial hash chunk size must be greater than zero")
     digest = make_digest(algorithm)
     with open(path, "rb") as handle:
+        if expected and not same_file_version(expected, os.fstat(handle.fileno())):
+            raise FileChangedDuringScan("Opened file differs from the expected file.")
         if size <= chunk_size * 3:
-            if stop_callback:
-                stop_callback()
-            digest.update(handle.read())
+            ranges = [(0, size)]
         else:
+            middle = (size // 2) - (chunk_size // 2)
+            ranges = [(0, chunk_size), (middle, chunk_size), (size - chunk_size, chunk_size)]
+        for offset, length in ranges:
             if stop_callback:
                 stop_callback()
-            digest.update(handle.read(chunk_size))
-            middle = max(0, (size // 2) - (chunk_size // 2))
-            handle.seek(middle)
-            if stop_callback:
-                stop_callback()
-            digest.update(handle.read(chunk_size))
-            handle.seek(max(0, size - chunk_size))
-            if stop_callback:
-                stop_callback()
-            digest.update(handle.read(chunk_size))
+            if offset:
+                handle.seek(offset)
+            sample = handle.read(length)
+            if len(sample) != length:
+                raise FileChangedDuringScan("File could not be sampled in full.")
+            digest.update(sample)
+        if expected and not same_file_version(expected, os.fstat(handle.fileno())):
+            raise FileChangedDuringScan("File changed during sampling.")
     digest.update(str(size).encode("ascii"))
     return digest.hexdigest()
 
@@ -177,12 +184,17 @@ def full_hash_file(
     progress_bytes: int = 16 * 1024 * 1024,
     progress_seconds: float = 5.0,
     algorithm: str = "sha256",
+    expected: os.stat_result | None = None,
 ) -> str:
+    if chunk_size <= 0:
+        raise ValueError("Full hash chunk size must be greater than zero")
     digest = make_digest(algorithm)
     bytes_read = 0
     next_emit = max(chunk_size, int(progress_bytes))
     last_emit = time.monotonic()
     with open(path, "rb") as handle:
+        if expected and not same_file_version(expected, os.fstat(handle.fileno())):
+            raise FileChangedDuringScan("Opened file differs from the expected file.")
         while True:
             if stop_callback:
                 stop_callback()
@@ -197,6 +209,8 @@ def full_hash_file(
                 progress_callback(bytes_read)
                 next_emit += max(chunk_size, int(progress_bytes))
                 last_emit = time.monotonic()
+        if expected and (bytes_read != expected.st_size or not same_file_version(expected, os.fstat(handle.fileno()))):
+            raise FileChangedDuringScan("File changed or could not be read in full.")
     return digest.hexdigest()
 
 
@@ -218,6 +232,28 @@ def path_for_io(path: str) -> str:
     if len(text) >= 240:
         return "\\\\?\\" + text
     return text
+
+
+def file_identity(info: os.stat_result) -> str | None:
+    # Windows DirEntry.stat may omit the file index. Never trust a cache hit without it.
+    if not info.st_ino:
+        return None
+    return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+
+
+def regular_local_file(info: os.stat_result) -> bool:
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat_mode.S_ISREG(info.st_mode) and not attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)
+
+
+def same_file_version(before: os.stat_result, after: os.stat_result) -> bool:
+    return (
+        regular_local_file(after)
+        and os.path.samestat(before, after)
+        and before.st_size == after.st_size
+        and before.st_mtime_ns == after.st_mtime_ns
+        and before.st_ctime_ns == after.st_ctime_ns
+    )
 
 
 class StorageScanner:
@@ -242,6 +278,7 @@ class StorageScanner:
         self.partial_hash_candidates = 0
         self.full_hash_candidates = 0
         self.cache_hits = 0
+        self.reuse_hashes = True
         self.current_file = ""
         self.last_error_path = ""
         self.last_error_phase = ""
@@ -281,6 +318,7 @@ class StorageScanner:
         self.total_root_used_bytes = self.estimate_roots_used(roots)
         source_state_start = snapshot_roots(roots)
         recovery_plan = assess_recovery(self.cache, mode, roots) if recovery != "restart" else None
+        self.reuse_hashes = recovery_plan is not None and not recovery_plan.source_changed
         if recovery == "resume" and (
             recovery_plan is None or recovery_plan.action != RecoveryAction.RESUME
         ):
@@ -572,9 +610,17 @@ class StorageScanner:
                                 continue
                             path = str(Path(normalize_path_text(entry.path)))
                             hash_algorithm = str(self.config.get("hash_algorithm", "sha256"))
-                            partial_hash, full_hash = self.cache.cached_hashes(
-                                path, int(stat.st_size), int(stat.st_mtime_ns), hash_algorithm
-                            )
+                            sample_bytes = int(self.config.get("partial_hash_bytes", 1024 * 1024))
+                            partial_hash = full_hash = None
+                            identity = file_identity(stat)
+                            if self.reuse_hashes:
+                                partial_hash, full_hash, cached_identity = self.cache.cached_hashes(
+                                    path, stat.st_size, stat.st_mtime_ns, hash_algorithm, sample_bytes
+                                )
+                                if (partial_hash or full_hash) and identity is None:
+                                    identity = file_identity(os.stat(path_for_io(path), follow_symlinks=False))
+                                if identity is None or cached_identity != identity:
+                                    partial_hash = full_hash = None
                             if partial_hash or full_hash:
                                 self.cache_hits += 1
                             modified_at = datetime.fromtimestamp(
@@ -592,6 +638,8 @@ class StorageScanner:
                                 partial_hash=partial_hash,
                                 full_hash=full_hash,
                                 hash_algorithm=hash_algorithm,
+                                partial_hash_bytes=sample_bytes,
+                                file_identity=identity,
                                 hardlink_key=self.hardlink_key(stat),
                                 hardlink_count=int(getattr(stat, "st_nlink", 1) or 1),
                             )
@@ -624,10 +672,8 @@ class StorageScanner:
             self.step_done += 1
             if not self.apply_validation(scan_id, record, result, "partial_hash"):
                 return
-            status, exc, digest = result[0], result[1], result[3]
-            if status == "error":
-                self.record_error(scan_id, record.path, "partial_hash", type(exc).__name__, str(exc), size=record.size)
-            elif digest and digest != record.partial_hash:
+            digest = result[3]
+            if digest and digest != record.partial_hash:
                 self.cache.update_hashes(scan_id, record.path, partial_hash=digest)
                 self.files_hashed += 1
 
@@ -639,6 +685,10 @@ class StorageScanner:
             lambda record, cancel: self.hash_worker("partial", record, chunk_size, algorithm, cancel),
             on_partial,
         )
+        if self.cache_hits:
+            # A change of sample size does not itself invalidate expensive full hashes.
+            # If new samples contradict a stored group, re-hash remaining candidates.
+            self.cache.invalidate_conflicting_hashes(scan_id)
         self.safe_commit(scan_id, "partial_hash")
 
         # Step 3: full content hash for files whose size and quick check both match.
@@ -680,10 +730,7 @@ class StorageScanner:
                 self.step_done += record.size
             if not self.apply_validation(scan_id, record, result, "full_hash"):
                 return
-            status, exc, _current, digest, _read = result
-            if status == "error":
-                self.record_error(scan_id, record.path, "full_hash", type(exc).__name__, str(exc), size=record.size)
-                return
+            digest = result[3]
             if digest and digest != record.full_hash:
                 self.cache.update_hashes(scan_id, record.path, full_hash=digest)
                 self.files_hashed += 1
@@ -698,6 +745,13 @@ class StorageScanner:
             lambda record, cancel: self.hash_worker("full", record, full_chunk, algorithm, cancel),
             on_full,
         )
+        if self.cache_hits:
+            for digest, size in self.cache.invalidate_conflicting_hashes(scan_id):
+                self.record_error(
+                    scan_id, str(self.cache.db_path), "full_hash", "ConflictingHashes",
+                    f"Conflicting samples for digest {digest}. Group excluded. Run a fresh validation scan.",
+                    size=size,
+                )
         self.safe_commit(scan_id, "full_hash")
 
     def hash_worker(
@@ -731,7 +785,12 @@ class StorageScanner:
                 current = os.stat(path_for_io(record.path), follow_symlinks=False)
             except (OSError, UnicodeError, ValueError) as exc:
                 return ("missing", exc, None, None, reported)
-            if int(current.st_size) != record.size or int(current.st_mtime_ns) != record.mtime_ns:
+            if (
+                not regular_local_file(current)
+                or current.st_size != record.size
+                or current.st_mtime_ns != record.mtime_ns
+                or (record.file_identity and file_identity(current) != record.file_identity)
+            ):
                 return ("changed", None, current, None, reported)
             existing = record.partial_hash if kind == "partial" else record.full_hash
             if existing:
@@ -744,6 +803,7 @@ class StorageScanner:
                         chunk_size,
                         algorithm=algorithm,
                         stop_callback=check_cancel,
+                        expected=current,
                     )
                 else:
                     digest = full_hash_file(
@@ -754,19 +814,26 @@ class StorageScanner:
                         progress_bytes=chunk_size,
                         progress_seconds=1.0,
                         algorithm=algorithm,
+                        expected=current,
                     )
             except (OSError, UnicodeError, ValueError) as exc:
                 return ("error", exc, current, None, reported)
+            try:
+                after = os.stat(path_for_io(record.path), follow_symlinks=False)
+            except (OSError, UnicodeError, ValueError) as exc:
+                return ("missing", exc, None, None, reported)
+            if not same_file_version(current, after):
+                return ("changed", None, after, None, reported)
             on_bytes(record.size)
-            return ("ok", None, current, digest, reported)
+            return ("ok", None, after, digest, reported)
         finally:
             if self.active_files.get(drive_key) == record.path:
                 self.active_files.pop(drive_key, None)
 
     def apply_validation(self, scan_id: int, record: FileRecord, result: tuple, phase: str) -> bool:
-        """Main thread: store what the worker found about the file before hashing it."""
+        """Persist only file versions that survived validation and hashing."""
         status, exc, current = result[0], result[1], result[2]
-        if status == "missing":
+        if status in ("missing", "error"):
             self.record_error(scan_id, record.path, phase, type(exc).__name__, str(exc), size=record.size)
             self.cache.remove_scan_file(scan_id, record.path)
             return False
@@ -776,14 +843,16 @@ class StorageScanner:
                 record.path,
                 phase,
                 "FileChangedDuringScan",
-                "File size or modified time changed after indexing; row omitted from this scan.",
+                "File type, identity, size or timestamps changed during the scan. This file was omitted.",
                 size=record.size,
             )
             self.cache.remove_scan_file(scan_id, record.path)
             return False
         record.hardlink_key = self.hardlink_key(current)
         record.hardlink_count = int(getattr(current, "st_nlink", 1) or 1)
-        self.cache.update_hardlink(scan_id, record.path, record.hardlink_key, record.hardlink_count)
+        self.cache.update_identity(
+            scan_id, record.path, record.hardlink_key, record.hardlink_count, file_identity(current)
+        )
         return True
 
     def count_live_duplicate(self, size: int, digest: str) -> None:
@@ -887,41 +956,6 @@ class StorageScanner:
             self.pending_errors.append((scan_id, str(path), phase, error_type, str(message), "error"))
         if self.errors % 50 == 0:
             self.safe_commit(scan_id, "database")
-
-    def validate_candidate(self, scan_id: int, record: FileRecord, phase: str) -> bool:
-        try:
-            current = os.stat(path_for_io(record.path), follow_symlinks=False)
-        except (OSError, UnicodeError, ValueError) as exc:
-            self.record_error(
-                scan_id,
-                record.path,
-                phase,
-                type(exc).__name__,
-                str(exc),
-                size=record.size,
-            )
-            self.cache.remove_scan_file(scan_id, record.path)
-            return False
-        if int(current.st_size) != record.size or int(current.st_mtime_ns) != record.mtime_ns:
-            self.record_error(
-                scan_id,
-                record.path,
-                phase,
-                "FileChangedDuringScan",
-                "File size or modified time changed after indexing; row omitted from this scan.",
-                size=record.size,
-            )
-            self.cache.remove_scan_file(scan_id, record.path)
-            return False
-        record.hardlink_key = self.hardlink_key(current)
-        record.hardlink_count = int(getattr(current, "st_nlink", 1) or 1)
-        self.cache.update_hardlink(
-            scan_id,
-            record.path,
-            record.hardlink_key,
-            record.hardlink_count,
-        )
-        return True
 
     def record_skip(
         self,

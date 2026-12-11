@@ -18,6 +18,7 @@ from storage_optimiser.recovery import RecoveryAction, assess_recovery, scan_fre
 from storage_optimiser.reports import export_csv_report, export_excel_report, export_scan_errors_csv
 from storage_optimiser.scan_control import read_log_tail, request_stop, scan_status, start_background_scan
 from storage_optimiser.scanner import StorageScanner, discover_windows_drive_details, discover_windows_drives
+from storage_optimiser.verification import verify_duplicate_group
 
 
 st.set_page_config(page_title="Storage Optimisation", layout="wide")
@@ -1145,6 +1146,32 @@ def duplicate_groups_for_table(rows: list[dict]) -> list[dict]:
     return out
 
 
+def render_group_verification(cache: StorageCache, scan_id: int, groups: list[dict]) -> None:
+    if not groups:
+        return
+    st.caption("Before manual cleanup, re-read every file in a group. This check leaves files unchanged.")
+    index = st.selectbox(
+        "Duplicate group",
+        range(len(groups)),
+        format_func=lambda i: (
+            f"#{groups[i]['group_id']} · {groups[i]['sample_filename']} · "
+            f"{groups[i]['path_count']} paths · {groups[i]['file_size']} per file"
+        ),
+        key=f"verify_group_{scan_id}",
+    )
+    if st.button("Verify group now", key=f"verify_now_{scan_id}"):
+        group = groups[index]
+        with st.spinner("Reading files and comparing full hashes…"):
+            result = verify_duplicate_group(cache, scan_id, group["full_hash"], group["file_size_bytes"])
+        if result["verified"]:
+            st.success(f"{result['physical_files']} distinct files matched at the time of this check.")
+            st.code("\n".join(result["paths"]), language=None)
+            st.caption("Keep a separate backup. Matching content alone does not establish which copy to keep.")
+        else:
+            st.warning("Group could not be verified. Keep all copies and investigate.")
+            st.text(result["reason"])
+
+
 def folder_summary_for_table(rows: list[dict]) -> list[dict]:
     out = []
     for row in rows:
@@ -1514,6 +1541,7 @@ def main() -> None:
             render_table("Duplicate groups sorted by wasted space", rows_to_df(views["duplicate_groups"]), [
                 "group_id", "file_count", "path_count", "file_size", "wasted_space", "involved_space", "drives", "sample_filename", "full_hash"
             ], 440)
+            render_group_verification(cache, scan_id, views["duplicate_groups"])
             render_table("Duplicate file rows", rows_to_df(duplicate_rows), FILE_COLUMNS, 460)
             render_table("Possible duplicate folders", rows_to_df(duplicate_folder_rows), [
                 "signature", "folder", "open_folder", "file_count", "total_size", "matching_folder_count"

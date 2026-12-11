@@ -2,9 +2,11 @@ import argparse
 import faulthandler
 import json
 import os
+import sqlite3
 import sys
 import time
 import traceback
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -59,6 +61,11 @@ def main() -> None:
     status_parser = sub.add_parser("status", help="Show running, interrupted, cancelled, failed, stale, or complete state")
     status_parser.add_argument("--json", action="store_true", help="Print machine-readable status")
 
+    verify_parser = sub.add_parser("verify-group", help="Recheck one duplicate group against current files, read-only")
+    verify_parser.add_argument("--scan-id", type=int, required=True, help="Scan ID from the saved results")
+    verify_parser.add_argument("--full-hash", required=True, help="Full hexadecimal digest from the duplicate group")
+    verify_parser.add_argument("--size", type=int, required=True, help="Size of each file in bytes")
+
     export_parser = sub.add_parser("export", help="Export Excel and CSV reports")
     export_parser.add_argument("--scan-id", type=int, default=None)
     export_parser.add_argument("--output", default=None)
@@ -66,7 +73,31 @@ def main() -> None:
     export_parser.add_argument("--include-all-files", action="store_true", help="Include all_files.csv in CSV export")
 
     args = parser.parse_args()
-    config = load_config(args.config)
+    config = load_config(args.config, prepare_test_data=args.command != "verify-group")
+
+    if args.command == "verify-group":
+        from .verification import verify_duplicate_group
+
+        digest = args.full_hash.lower()
+        if not 0 < args.scan_id < 2**63 or not 0 <= args.size < 2**63:
+            verify_parser.error("Specify a positive scan ID and a non-negative file size within SQLite limits.")
+        if not digest or len(digest) % 2 or any(char not in "0123456789abcdef" for char in digest):
+            verify_parser.error("Supply the complete hexadecimal digest from the duplicate group.")
+        db_path = Path(config["database_path"])
+        if not db_path.is_file():
+            verify_parser.error(f"No scan database found at {db_path}")
+        try:
+            with closing(StorageCache(db_path, read_only=True)) as cache:
+                result = verify_duplicate_group(cache, args.scan_id, digest, args.size)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            verify_parser.error(f"Verification failed. {exc}")
+        if not result["verified"]:
+            print(safe_console_text(f"Unverified. {result['reason']}"), file=sys.stderr)
+            raise SystemExit(1)
+        print(f"Verified {len(result['paths'])} paths across {result['physical_files']} physical files.")
+        for path in result["paths"]:
+            print(safe_console_text(str(path)))
+        return
 
     if args.command == "status":
         status = scan_status(config)

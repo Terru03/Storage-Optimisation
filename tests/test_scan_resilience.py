@@ -62,10 +62,11 @@ class ScanResilienceTests(unittest.TestCase):
                     chunk_size: int,
                     algorithm: str = "sha256",
                     stop_callback=None,
+                    expected=None,
                 ) -> str:
                     if path.endswith("bad.bin"):
                         raise PermissionError("locked for test")
-                    return partial_hash_file(path, size, chunk_size, algorithm)
+                    return partial_hash_file(path, size, chunk_size, algorithm, stop_callback, expected)
 
                 with patch("storage_optimiser.scanner.partial_hash_file", side_effect=partial_hash_with_failure):
                     result = scanner.scan("full", roots=[str(root)])
@@ -96,10 +97,11 @@ class ScanResilienceTests(unittest.TestCase):
                     chunk_size: int,
                     algorithm: str = "sha256",
                     stop_callback=None,
+                    expected=None,
                 ) -> str:
                     if path.endswith("vanished.bin"):
                         raise FileNotFoundError("file disappeared for test")
-                    return partial_hash_file(path, size, chunk_size, algorithm)
+                    return partial_hash_file(path, size, chunk_size, algorithm, stop_callback, expected)
 
                 with patch("storage_optimiser.scanner.partial_hash_file", side_effect=partial_hash_with_missing):
                     result = scanner.scan("full", roots=[str(root)])
@@ -229,7 +231,8 @@ class ScanResilienceTests(unittest.TestCase):
             finally:
                 cache.close()
             long_path = "C:\\" + ("nested\\" * 45) + "file.bin"
-            self.assertTrue(path_for_io(long_path).startswith("\\\\?\\"))
+            with patch("storage_optimiser.scanner.os.name", "nt"):
+                self.assertTrue(path_for_io(long_path).startswith("\\\\?\\"))
 
     def test_full_hash_checks_stop_between_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -350,6 +353,7 @@ class ScanResilienceTests(unittest.TestCase):
                 chunk_size: int,
                 algorithm: str = "sha256",
                 stop_callback=None,
+                expected=None,
             ) -> str:
                 nonlocal changed
                 if not changed:
@@ -366,6 +370,7 @@ class ScanResilienceTests(unittest.TestCase):
                     chunk_size,
                     algorithm=algorithm,
                     stop_callback=stop_callback,
+                    expected=expected,
                 )
 
             try:

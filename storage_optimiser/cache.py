@@ -9,8 +9,12 @@ from .models import FileRecord
 
 
 class StorageCache:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
+        if read_only:
+            self.conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            self.conn.row_factory = sqlite3.Row
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, timeout=5)
         self.conn.row_factory = sqlite3.Row
@@ -142,6 +146,9 @@ class StorageCache:
         self.ensure_column("files", "hash_algorithm", "TEXT DEFAULT 'sha256'")
         self.ensure_column("files", "hardlink_key", "TEXT")
         self.ensure_column("files", "hardlink_count", "INTEGER DEFAULT 1")
+        for table in ("files", "scan_files"):
+            self.ensure_column(table, "partial_hash_bytes", "INTEGER")
+            self.ensure_column(table, "file_identity", "TEXT")
         self.ensure_column("scan_errors", "phase", "TEXT DEFAULT ''")
         self.ensure_column("scan_errors", "severity", "TEXT DEFAULT 'error'")
         for column, column_type in {
@@ -368,15 +375,14 @@ class StorageCache:
     def find_recoverable_scan(self, mode: str, roots: list[str]) -> dict[str, Any] | None:
         row = self._execute(
             """
-            SELECT *
-            FROM scans
-            WHERE mode = ? AND root_paths = ?
-              AND status IN (
+            SELECT * FROM (
+                SELECT * FROM scans WHERE mode = ? AND root_paths = ?
+                ORDER BY id DESC LIMIT 1
+            )
+            WHERE status IN (
                   'interrupted', 'cancelled', 'stopped_by_user', 'failed', 'stale',
                   'complete_with_errors'
               )
-            ORDER BY id DESC
-            LIMIT 1
             """,
             (mode, json.dumps(roots)),
         ).fetchone()
@@ -387,19 +393,22 @@ class StorageCache:
         path: str,
         size: int,
         mtime_ns: int,
-        hash_algorithm: str = "sha256",
-    ) -> tuple[str | None, str | None]:
+        hash_algorithm: str,
+        partial_hash_bytes: int,
+    ) -> tuple[str | None, str | None, str | None]:
         row = self._execute(
             """
-            SELECT partial_hash, full_hash
+            SELECT CASE WHEN partial_hash_bytes = ? THEN partial_hash END AS partial_hash,
+                   full_hash, file_identity
             FROM files
             WHERE path = ? AND size = ? AND mtime_ns = ? AND hash_algorithm = ?
+              AND file_identity IS NOT NULL
             """,
-            (path, size, mtime_ns, hash_algorithm),
+            (partial_hash_bytes, path, size, mtime_ns, hash_algorithm),
         ).fetchone()
         if row is None:
-            return None, None
-        return row["partial_hash"], row["full_hash"]
+            return None, None, None
+        return row["partial_hash"], row["full_hash"], row["file_identity"]
 
     def upsert_file(self, scan_id: int, record: FileRecord) -> None:
         now = self.now_text()
@@ -408,9 +417,9 @@ class StorageCache:
             INSERT INTO files(
                 path, folder, drive, filename, extension, size, mtime_ns, modified_at,
                 partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count,
-                last_seen_scan_id, scan_date, updated_at
+                last_seen_scan_id, scan_date, updated_at, partial_hash_bytes, file_identity
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 folder = excluded.folder,
                 drive = excluded.drive,
@@ -422,6 +431,8 @@ class StorageCache:
                 partial_hash = excluded.partial_hash,
                 full_hash = excluded.full_hash,
                 hash_algorithm = excluded.hash_algorithm,
+                partial_hash_bytes = excluded.partial_hash_bytes,
+                file_identity = excluded.file_identity,
                 hardlink_key = excluded.hardlink_key,
                 hardlink_count = excluded.hardlink_count,
                 last_seen_scan_id = excluded.last_seen_scan_id,
@@ -445,6 +456,8 @@ class StorageCache:
                 scan_id,
                 now,
                 now,
+                record.partial_hash_bytes,
+                record.file_identity,
             ),
         )
         self._execute(
@@ -452,9 +465,9 @@ class StorageCache:
             INSERT INTO scan_files(
                 last_seen_scan_id, path, folder, drive, filename, extension, size,
                 mtime_ns, modified_at, partial_hash, full_hash, hash_algorithm,
-                hardlink_key, hardlink_count, scan_date, updated_at
+                hardlink_key, hardlink_count, scan_date, updated_at, partial_hash_bytes, file_identity
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(last_seen_scan_id, path) DO UPDATE SET
                 folder = excluded.folder,
                 drive = excluded.drive,
@@ -466,6 +479,8 @@ class StorageCache:
                 partial_hash = excluded.partial_hash,
                 full_hash = excluded.full_hash,
                 hash_algorithm = excluded.hash_algorithm,
+                partial_hash_bytes = excluded.partial_hash_bytes,
+                file_identity = excluded.file_identity,
                 hardlink_key = excluded.hardlink_key,
                 hardlink_count = excluded.hardlink_count,
                 scan_date = excluded.scan_date,
@@ -488,6 +503,8 @@ class StorageCache:
                 int(record.hardlink_count),
                 now,
                 now,
+                record.partial_hash_bytes,
+                record.file_identity,
             ),
         )
 
@@ -507,9 +524,9 @@ class StorageCache:
             SET partial_hash = COALESCE(?, partial_hash),
                 full_hash = COALESCE(?, full_hash),
                 updated_at = ?
-            WHERE path = ?
+            WHERE last_seen_scan_id = ? AND path = ?
             """,
-            (partial_hash, full_hash, self.now_text(), path),
+            (partial_hash, full_hash, self.now_text(), scan_id, path),
         )
         self._execute(
             """
@@ -522,35 +539,52 @@ class StorageCache:
             (partial_hash, full_hash, self.now_text(), scan_id, path),
         )
 
-    def update_hardlink(
+    def update_identity(
         self,
         scan_id: int,
         path: str,
         hardlink_key: str | None,
         hardlink_count: int,
+        file_identity: str | None,
     ) -> None:
-        self._execute(
+        for table in ("files", "scan_files"):
+            self._execute(
+                f"""
+                UPDATE {table}
+                SET hardlink_key = ?, hardlink_count = ?, file_identity = ?, updated_at = ?
+                WHERE last_seen_scan_id = ? AND path = ?
+                """,
+                (hardlink_key, int(hardlink_count), file_identity, self.now_text(), scan_id, path),
+            )
+
+    def invalidate_conflicting_hashes(self, scan_id: int) -> list[tuple[str, int]]:
+        """A matching full digest cannot legitimately have differing samples of equal size."""
+        conflicts = self._execute(
             """
-            UPDATE files
-            SET hardlink_key = ?, hardlink_count = ?, updated_at = ?
-            WHERE path = ?
+            SELECT full_hash, size FROM scan_files
+            WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL AND partial_hash IS NOT NULL
+            GROUP BY full_hash, size
+            HAVING MIN(partial_hash) != MAX(partial_hash)
             """,
-            (hardlink_key, int(hardlink_count), self.now_text(), path),
-        )
-        self._execute(
-            """
-            UPDATE scan_files
-            SET hardlink_key = ?, hardlink_count = ?, updated_at = ?
-            WHERE last_seen_scan_id = ? AND path = ?
-            """,
-            (hardlink_key, int(hardlink_count), self.now_text(), scan_id, path),
-        )
+            (scan_id,),
+        ).fetchall()
+        for row in conflicts:
+            for table in ("files", "scan_files"):
+                self._execute(
+                    f"""
+                    UPDATE {table} SET full_hash = NULL
+                    WHERE last_seen_scan_id = ? AND full_hash = ? AND size = ?
+                    """,
+                    (scan_id, row["full_hash"], row["size"]),
+                )
+        return [(row["full_hash"], row["size"]) for row in conflicts]
 
     def remove_scan_file(self, scan_id: int, path: str) -> None:
-        self._execute(
-            "DELETE FROM scan_files WHERE last_seen_scan_id = ? AND path = ?",
-            (scan_id, path),
-        )
+        for table in ("files", "scan_files"):
+            self._execute(
+                f"DELETE FROM {table} WHERE last_seen_scan_id = ? AND path = ?",
+                (scan_id, path),
+            )
 
     def add_error(
         self,
@@ -744,7 +778,8 @@ class StorageCache:
             rows = self._execute(
                 f"""
                 SELECT path, folder, drive, filename, extension, size, mtime_ns, modified_at,
-                       partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count
+                       partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count,
+                       partial_hash_bytes, file_identity
                 FROM scan_files
                 WHERE {where} AND path > ?
                 ORDER BY path
@@ -770,13 +805,16 @@ class StorageCache:
                     hash_algorithm=str(row["hash_algorithm"] or "sha256"),
                     hardlink_key=row["hardlink_key"],
                     hardlink_count=int(row["hardlink_count"] or 1),
+                    partial_hash_bytes=row["partial_hash_bytes"],
+                    file_identity=row["file_identity"],
                 )
 
     def files_for_size(self, scan_id: int, size: int) -> list[FileRecord]:
         rows = self.conn.execute(
             """
             SELECT path, folder, drive, filename, extension, size, mtime_ns, modified_at,
-                   partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count
+                   partial_hash, full_hash, hash_algorithm, hardlink_key, hardlink_count,
+                   partial_hash_bytes, file_identity
             FROM scan_files
             WHERE last_seen_scan_id = ? AND size = ?
             ORDER BY path
@@ -798,6 +836,8 @@ class StorageCache:
                 hash_algorithm=str(row["hash_algorithm"] or "sha256"),
                 hardlink_key=row["hardlink_key"],
                 hardlink_count=int(row["hardlink_count"] or 1),
+                partial_hash_bytes=row["partial_hash_bytes"],
+                file_identity=row["file_identity"],
             )
             for row in rows
         ]
@@ -1097,6 +1137,18 @@ class StorageCache:
             """,
             (scan_id, int(limit)),
         ).fetchall()
+        return [dict(row) for row in rows]
+
+    def duplicate_group_members(self, scan_id: int, full_hash: str, size: int) -> list[dict[str, Any]]:
+        """Return every recorded path, independent of the dashboard's display limits."""
+        rows = self._execute(
+            """
+            SELECT * FROM scan_files
+            WHERE last_seen_scan_id = ? AND full_hash = ? AND size = ?
+            ORDER BY path
+            """,
+            (scan_id, full_hash, size),
+        )
         return [dict(row) for row in rows]
 
     def duplicate_file_rows(self, scan_id: int, limit: int = 500) -> list[dict[str, Any]]:

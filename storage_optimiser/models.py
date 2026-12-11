@@ -16,6 +16,8 @@ class FileRecord:
     hash_algorithm: str = "sha256"
     hardlink_key: str | None = None
     hardlink_count: int = 1
+    file_identity: str | None = None
+    partial_hash_bytes: int | None = None
 
 
 @dataclass
