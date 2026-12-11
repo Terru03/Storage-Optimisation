@@ -17,10 +17,12 @@ def contains_bytes(path: Path, needles: list[bytes]) -> bool:
 def verify(artifact: Path, source_root: Path) -> list[str]:
     failures: list[str] = []
     needles = []
-    local_paths = {source_root.resolve(), Path.home().resolve()}
+    # Windows may expand short names, change case or resolve a junction. Build
+    # artefacts can contain either spelling. Use strings to retain case differences.
     local_text = {
         text
-        for path in local_paths
+        for original in (source_root, Path.home())
+        for path in (original.absolute(), original.resolve())
         for text in (str(path), str(path).replace("\\", "/"))
     }
     for text in local_text:
@@ -47,7 +49,7 @@ def main() -> None:
     parser.add_argument("artifact", type=Path)
     parser.add_argument("source_root", type=Path)
     args = parser.parse_args()
-    failures = verify(args.artifact.resolve(), args.source_root.resolve())
+    failures = verify(args.artifact.resolve(), args.source_root)
     if failures:
         raise SystemExit("Artifact check failed:\n" + "\n".join(failures))
     print("ARTIFACT_CHECK_OK")

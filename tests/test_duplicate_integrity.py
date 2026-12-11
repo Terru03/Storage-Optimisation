@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from storage_optimiser import scanner
@@ -115,6 +116,25 @@ class DuplicateIntegrityTests(unittest.TestCase):
             with self.subTest(function=hash_function.__name__):
                 with self.assertRaises(scanner.FileChangedDuringScan):
                     hash_function(str(self.second), *args, expected=self.first.stat())
+
+    def test_windows_creation_and_change_times_are_compared_like_for_like(self):
+        def info(birth, change):
+            return SimpleNamespace(
+                st_dev=1, st_ino=42, st_mode=0o100644, st_size=len(self.body), st_mtime_ns=20,
+                st_birthtime_ns=birth, st_ctime_ns=change,
+            )
+
+        expected, opened = info(10, 10), info(10, 20)
+        path = str(self.first)
+        with patch.object(scanner.os, "name", "nt"):
+            with patch.object(scanner.os, "fstat", side_effect=[opened, opened]):
+                self.assertEqual(scanner.full_hash_file(path, expected=expected), self.digest)
+            with patch.object(scanner.os, "fstat", return_value=info(11, 20)):
+                with self.assertRaises(scanner.FileChangedDuringScan):
+                    scanner.full_hash_file(path, expected=expected)
+            with patch.object(scanner.os, "fstat", side_effect=[opened, info(10, 21)]):
+                with self.assertRaises(scanner.FileChangedDuringScan):
+                    scanner.partial_hash_file(path, len(self.body), 64, expected=expected)
 
     def test_short_sample_is_rejected(self):
         with self.assertRaises(scanner.FileChangedDuringScan):

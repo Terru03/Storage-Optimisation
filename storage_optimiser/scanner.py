@@ -154,8 +154,7 @@ def partial_hash_file(
         raise ValueError("Partial hash chunk size must be greater than zero")
     digest = make_digest(algorithm)
     with open(path, "rb") as handle:
-        if expected and not same_file_version(expected, os.fstat(handle.fileno())):
-            raise FileChangedDuringScan("Opened file differs from the expected file.")
+        opened = checked_handle_version(handle.fileno(), expected) if expected is not None else None
         if size <= chunk_size * 3:
             ranges = [(0, size)]
         else:
@@ -170,7 +169,7 @@ def partial_hash_file(
             if len(sample) != length:
                 raise FileChangedDuringScan("File could not be sampled in full.")
             digest.update(sample)
-        if expected and not same_file_version(expected, os.fstat(handle.fileno())):
+        if opened is not None and not same_file_version(opened, os.fstat(handle.fileno())):
             raise FileChangedDuringScan("File changed during sampling.")
     digest.update(str(size).encode("ascii"))
     return digest.hexdigest()
@@ -193,8 +192,7 @@ def full_hash_file(
     next_emit = max(chunk_size, int(progress_bytes))
     last_emit = time.monotonic()
     with open(path, "rb") as handle:
-        if expected and not same_file_version(expected, os.fstat(handle.fileno())):
-            raise FileChangedDuringScan("Opened file differs from the expected file.")
+        opened = checked_handle_version(handle.fileno(), expected) if expected is not None else None
         while True:
             if stop_callback:
                 stop_callback()
@@ -209,7 +207,9 @@ def full_hash_file(
                 progress_callback(bytes_read)
                 next_emit += max(chunk_size, int(progress_bytes))
                 last_emit = time.monotonic()
-        if expected and (bytes_read != expected.st_size or not same_file_version(expected, os.fstat(handle.fileno()))):
+        if opened is not None and (
+            bytes_read != opened.st_size or not same_file_version(opened, os.fstat(handle.fileno()))
+        ):
             raise FileChangedDuringScan("File changed or could not be read in full.")
     return digest.hexdigest()
 
@@ -246,14 +246,32 @@ def regular_local_file(info: os.stat_result) -> bool:
     return stat_mode.S_ISREG(info.st_mode) and not attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)
 
 
-def same_file_version(before: os.stat_result, after: os.stat_result) -> bool:
+def _same_file_metadata(before: os.stat_result, after: os.stat_result) -> bool:
     return (
         regular_local_file(after)
         and os.path.samestat(before, after)
         and before.st_size == after.st_size
         and before.st_mtime_ns == after.st_mtime_ns
-        and before.st_ctime_ns == after.st_ctime_ns
     )
+
+
+def same_file_version(before: os.stat_result, after: os.stat_result) -> bool:
+    """Compare two path stats or two handle stats, including their change timestamps."""
+    return _same_file_metadata(before, after) and before.st_ctime_ns == after.st_ctime_ns
+
+
+def checked_handle_version(fd: int, expected: os.stat_result) -> os.stat_result:
+    opened = os.fstat(fd)
+    # CPython 3.12 on Windows exposes creation time in stat().st_ctime_ns
+    # and change time in fstat().st_ctime_ns. Compare creation times across
+    # APIs, then compare change times on the same handle after reading.
+    if os.name == "nt" and hasattr(expected, "st_birthtime_ns"):
+        matches = _same_file_metadata(expected, opened) and expected.st_birthtime_ns == opened.st_birthtime_ns
+    else:
+        matches = same_file_version(expected, opened)
+    if not matches:
+        raise FileChangedDuringScan("Opened file differs from the expected file.")
+    return opened
 
 
 class StorageScanner:
