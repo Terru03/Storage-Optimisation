@@ -18,7 +18,7 @@ from .config import drive_for_path
 from .models import FileRecord
 from .paths import ensure_app_dirs
 from .preflight import scan_state_error, snapshot_roots
-from .recovery import RecoveryAction, assess_recovery
+from .recovery import RecoveryAction, assess_recovery, source_states_match
 from .scan_control import stop_requested, write_json
 
 ProgressCallback = Callable[[dict], None]
@@ -341,7 +341,10 @@ class StorageScanner:
         roots = self.resolve_roots(mode, roots)
         self.total_root_used_bytes = self.estimate_roots_used(roots)
         source_state_start = snapshot_roots(roots)
-        recovery_plan = assess_recovery(self.cache, mode, roots) if recovery != "restart" else None
+        recovery_plan = (
+            assess_recovery(self.cache, mode, roots, current_state=source_state_start)
+            if recovery != "restart" else None
+        )
         self.reuse_hashes = recovery_plan is not None and not recovery_plan.source_changed
         if recovery == "resume" and (
             recovery_plan is None or recovery_plan.action != RecoveryAction.RESUME
@@ -377,12 +380,14 @@ class StorageScanner:
         if self.config.get("prevent_sleep_during_scan", True):
             keep_system_awake(True)
         try:
-            return self._run_scan(scan_id, mode, roots, stats)
+            return self._run_scan(scan_id, mode, roots, stats, source_state_start)
         finally:
             if self.config.get("prevent_sleep_during_scan", True):
                 keep_system_awake(False)
 
-    def _run_scan(self, scan_id: int, mode: str, roots: list[str], stats: dict) -> dict:
+    def _run_scan(
+        self, scan_id: int, mode: str, roots: list[str], stats: dict, source_state_start: dict
+    ) -> dict:
         self.begin_step("indexing", self.total_root_used_bytes)
         try:
             self.emit(
@@ -420,9 +425,18 @@ class StorageScanner:
                 self.cache.optimize()
             except sqlite3.Error as exc:
                 self.record_error(scan_id, self.current_file, "database", type(exc).__name__, str(exc))
+            source_state_end = snapshot_roots(roots)
+            # Recovery already checks scans with errors. Do not label a silent
+            # drive swap as a clean finish or reuse its work on the next scan.
+            if not self.errors and not source_states_match(source_state_start, source_state_end):
+                self.record_error(
+                    scan_id, " | ".join(roots), "writing_summaries", "SourceChangedDuringScan",
+                    "A source root changed or became unavailable. Run a fresh scan.",
+                    skipped_file=False,
+                )
             status = "complete_with_errors" if self.errors else "complete"
             stats.update(self.runtime_stats(stats))
-            self.cache.finish_scan(scan_id, stats, status, source_state=snapshot_roots(roots))
+            self.cache.finish_scan(scan_id, stats, status, source_state=source_state_end)
             self.emit(scan_id, mode, status, **self.progress_stats(stats), progress_ratio=1.0)
             return stats
         except KeyboardInterrupt:
@@ -970,9 +984,12 @@ class StorageScanner:
         error_type: str,
         message: str,
         size: int = 0,
+        *,
+        skipped_file: bool = True,
     ) -> None:
         self.errors += 1
-        self.files_skipped += 1
+        if skipped_file:
+            self.files_skipped += 1
         self.last_error_path = str(path)
         self.last_error_phase = phase
         self.last_error_message = str(message)

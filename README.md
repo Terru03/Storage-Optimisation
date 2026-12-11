@@ -223,6 +223,8 @@ python -m storage_optimiser.cli verify-group --scan-id 7 --full-hash FULL_DIGEST
 
 Verification returns a non-zero exit code for an unverified group. Missing or changed files, stale sources and interrupted scans require investigation. A successful check records no permanent approval. Keep an independent backup and decide which copies you need. The check never modifies or removes scanned files.
 
+Verification checks all selected roots before and after reading the group. A finished scan needs matching, accessible roots at the start and end of the scan and at both verification checks. If a removable drive disconnected, the root folder changed or the saved records are incomplete, reconnect the original sources and run a fresh scan. A crashed worker can still resume from its initial snapshot when no final snapshot was written and all sources match.
+
 ## Progress and long scans
 
 A scan runs in three steps, and the dashboard shows the current one:
