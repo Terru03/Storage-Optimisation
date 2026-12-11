@@ -207,6 +207,8 @@ The scanner avoids full-hashing every file unnecessarily.
 
 SHA-256 is the default hashing algorithm. Cache reuse requires the same path, file identity, size, modification time and algorithm. Older caches without file identities are refreshed as files are scanned. Changing `partial_hash_bytes` refreshes the samples. Matching full hashes can still be reused unless the new samples disagree. The scanner checks files again after reading them and omits changed or unreadable candidates. Hardlinks do not count as additional reclaimable space.
 
+Two paths to the same physical file count once, even when they appear under different drive labels. A portable file only counts as backed up when the backup location contains a separate matching file. The dashboard and exports recalculate duplicate totals from saved file records. Run a fresh scan if an older record lacks file identities.
+
 This identifies exact byte-for-byte matches. It does not attempt perceptual photo/video similarity detection.
 
 ## Verify a duplicate group before manual cleanup
@@ -294,6 +296,8 @@ Reports are written under `reports\` by default and can include:
 - scan errors and skipped files.
 
 CSV output streams full result tables. Excel sheets are capped by `report_max_rows_per_sheet` (at most 200,000 rows) and the summary states how many rows were included. File names that start like a spreadsheet formula are made inert before export.
+
+Automatic exports use numbered names when a report already exists. Use a new filename for an explicit Excel or error CSV export. A custom CSV report folder must be new or empty and cannot be a symlink or junction. The exporter publishes `summary.csv` last. Treat a folder without it as incomplete and export again to a new folder. On non-Windows systems the output filesystem must support hard links.
 
 ## Configuration
 

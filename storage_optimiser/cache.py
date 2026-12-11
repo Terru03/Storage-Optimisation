@@ -9,6 +9,23 @@ from .models import FileRecord
 from .preflight import cache_path_error
 
 
+# Drive labels can be aliases. The hard-link key already includes the device.
+# Keep these expressions consistent with analysis.physical_file_key.
+def _physical_key(alias: str = "") -> str:
+    return f"COALESCE(NULLIF({alias}hardlink_key, ''), NULLIF({alias}file_identity, ''), {alias}path)"
+
+
+_PHYSICAL_COUNT = f"COUNT(DISTINCT {_physical_key()})"
+_BACKUP_MATCH = f"""
+    EXISTS (
+        SELECT 1 FROM scan_files b
+        WHERE b.last_seen_scan_id = p.last_seen_scan_id
+          AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
+          AND {_physical_key("b.")} <> {_physical_key("p.")}
+    )
+"""
+
+
 class StorageCache:
     def __init__(self, db_path: str | Path, *, read_only: bool = False):
         self.db_path = Path(db_path)
@@ -847,27 +864,17 @@ class StorageCache:
 
     def duplicate_stats(self, scan_id: int) -> dict[str, int]:
         row = self._execute(
-            """
+            f"""
             SELECT COUNT(*) AS duplicate_groups,
                    COALESCE(SUM((file_count - 1) * size), 0) AS duplicate_review_bytes,
                    COALESCE(SUM(file_count * size), 0) AS duplicate_involved_bytes,
                    COALESCE(MAX(file_count * size), 0) AS biggest_duplicate_group_bytes
             FROM (
-                SELECT size,
-                       COUNT(DISTINCT CASE
-                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                           THEN drive || ':' || hardlink_key
-                           ELSE path
-                       END) AS file_count
+                SELECT size, {_PHYSICAL_COUNT} AS file_count
                 FROM scan_files
-                WHERE last_seen_scan_id = ?
-                  AND full_hash IS NOT NULL
+                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
                 GROUP BY full_hash, size
-                HAVING COUNT(DISTINCT CASE
-                    WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                    THEN drive || ':' || hardlink_key
-                    ELSE path
-                END) > 1
+                HAVING file_count > 1
             )
             """,
             (scan_id,),
@@ -1103,44 +1110,29 @@ class StorageCache:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def duplicate_group_rows(self, scan_id: int, limit: int = 100) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT full_hash,
-                   MIN(filename) AS sample_filename,
-                   MIN(size) AS file_size_bytes,
-                   COUNT(*) AS path_count,
-                   COUNT(DISTINCT CASE
-                       WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                       THEN drive || ':' || hardlink_key
-                       ELSE path
-                   END) AS file_count,
-                   (COUNT(DISTINCT CASE
-                       WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                       THEN drive || ':' || hardlink_key
-                       ELSE path
-                   END) - 1) * MIN(size) AS wasted_bytes,
-                   COUNT(DISTINCT CASE
-                       WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                       THEN drive || ':' || hardlink_key
-                       ELSE path
-                   END) * MIN(size) AS involved_bytes,
-                   GROUP_CONCAT(DISTINCT drive) AS drives
-            FROM scan_files
-            WHERE last_seen_scan_id = ?
-              AND full_hash IS NOT NULL
-            GROUP BY full_hash, size
-            HAVING COUNT(DISTINCT CASE
-                WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                THEN drive || ':' || hardlink_key
-                ELSE path
-            END) > 1
+    def iter_duplicate_groups(self, scan_id: int, limit: int = -1):
+        return self.iter_query_rows(
+            f"""
+            SELECT full_hash, sample_filename, file_size_bytes, path_count, file_count,
+                   (file_count - 1) * file_size_bytes AS wasted_bytes,
+                   file_count * file_size_bytes AS involved_bytes, drives
+            FROM (
+                SELECT full_hash, MIN(filename) AS sample_filename, size AS file_size_bytes,
+                       COUNT(*) AS path_count, {_PHYSICAL_COUNT} AS file_count,
+                       GROUP_CONCAT(DISTINCT drive) AS drives
+                FROM scan_files
+                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
+                GROUP BY full_hash, size
+                HAVING file_count > 1
+            )
             ORDER BY wasted_bytes DESC
             LIMIT ?
             """,
             (scan_id, int(limit)),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        )
+
+    def duplicate_group_rows(self, scan_id: int, limit: int = 100) -> list[dict[str, Any]]:
+        return list(self.iter_duplicate_groups(scan_id, limit))
 
     def duplicate_group_members(self, scan_id: int, full_hash: str, size: int) -> list[dict[str, Any]]:
         """Return every recorded path, independent of the dashboard's display limits."""
@@ -1154,100 +1146,59 @@ class StorageCache:
         )
         return [dict(row) for row in rows]
 
-    def duplicate_file_rows(self, scan_id: int, limit: int = 500) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
+    def iter_duplicate_files(self, scan_id: int, limit: int = -1):
+        return self.iter_query_rows(
+            f"""
             SELECT f.*
             FROM scan_files f
             JOIN (
                 SELECT full_hash, size
                 FROM scan_files
-                WHERE last_seen_scan_id = ?
-                  AND full_hash IS NOT NULL
+                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
                 GROUP BY full_hash, size
-                HAVING COUNT(DISTINCT CASE
-                    WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                    THEN drive || ':' || hardlink_key
-                    ELSE path
-                END) > 1
+                HAVING {_PHYSICAL_COUNT} > 1
             ) d ON f.full_hash = d.full_hash AND f.size = d.size
             WHERE f.last_seen_scan_id = ?
             ORDER BY f.size DESC, f.path
             LIMIT ?
             """,
             (scan_id, scan_id, int(limit)),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        )
+
+    def duplicate_file_rows(self, scan_id: int, limit: int = 500) -> list[dict[str, Any]]:
+        return list(self.iter_duplicate_files(scan_id, limit))
+
+    def iter_portable_files(
+        self, scan_id: int, portable_drive: str, backup_drive: str, *, backed_up: bool, limit: int = -1
+    ):
+        return self.iter_query_rows(
+            f"""
+            SELECT p.*
+            FROM scan_files p
+            WHERE p.last_seen_scan_id = ? AND p.drive = ?
+              AND ({_BACKUP_MATCH}) = ?
+            ORDER BY p.size DESC, p.path
+            LIMIT ?
+            """,
+            (scan_id, portable_drive, backup_drive, int(backed_up), int(limit)),
+        )
 
     def p_files_on_b_rows(self, scan_id: int, portable_drive: str, backup_drive: str, limit: int = 500) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT p.*
-            FROM scan_files p
-            WHERE p.last_seen_scan_id = ?
-              AND p.drive = ?
-              AND p.full_hash IS NOT NULL
-              AND EXISTS (
-                  SELECT 1 FROM scan_files b
-                  WHERE b.last_seen_scan_id = p.last_seen_scan_id
-                    AND b.drive = ?
-                    AND b.full_hash = p.full_hash
-                    AND b.size = p.size
-              )
-            ORDER BY p.size DESC, p.path
-            LIMIT ?
-            """,
-            (scan_id, portable_drive, backup_drive, int(limit)),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        return list(self.iter_portable_files(scan_id, portable_drive, backup_drive, backed_up=True, limit=limit))
 
     def p_files_not_on_b_rows(self, scan_id: int, portable_drive: str, backup_drive: str, limit: int = 500) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT p.*
-            FROM scan_files p
-            WHERE p.last_seen_scan_id = ?
-              AND p.drive = ?
-              AND (
-                  p.full_hash IS NULL OR NOT EXISTS (
-                      SELECT 1 FROM scan_files b
-                      WHERE b.last_seen_scan_id = p.last_seen_scan_id
-                        AND b.drive = ?
-                        AND b.full_hash = p.full_hash
-                        AND b.size = p.size
-                  )
-              )
-            ORDER BY p.size DESC, p.path
-            LIMIT ?
-            """,
-            (scan_id, portable_drive, backup_drive, int(limit)),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        return list(self.iter_portable_files(scan_id, portable_drive, backup_drive, backed_up=False, limit=limit))
 
     def portable_backup_counts(self, scan_id: int, portable_drive: str, backup_drive: str) -> tuple[int, int]:
         row = self._execute(
-            """
-            SELECT
-                SUM(
-                    CASE WHEN p.full_hash IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM scan_files b
-                        WHERE b.last_seen_scan_id = p.last_seen_scan_id
-                          AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
-                    ) THEN 1 ELSE 0 END
-                ) AS on_backup,
-                SUM(
-                    CASE WHEN p.full_hash IS NULL OR NOT EXISTS (
-                        SELECT 1 FROM scan_files b
-                        WHERE b.last_seen_scan_id = p.last_seen_scan_id
-                          AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
-                    ) THEN 1 ELSE 0 END
-                ) AS not_on_backup
+            f"""
+            SELECT COUNT(*) AS total, COALESCE(SUM({_BACKUP_MATCH}), 0) AS on_backup
             FROM scan_files p
             WHERE p.last_seen_scan_id = ? AND p.drive = ?
             """,
-            (backup_drive, backup_drive, scan_id, portable_drive),
+            (backup_drive, scan_id, portable_drive),
         ).fetchone()
-        return int(row["on_backup"] or 0), int(row["not_on_backup"] or 0)
+        return int(row["on_backup"]), int(row["total"] - row["on_backup"])
 
     def old_editing_rows(self, scan_id: int, portable_drive: str, extensions: list[str], limit: int = 200) -> list[dict[str, Any]]:
         if not extensions:

@@ -1236,6 +1236,7 @@ def load_scan_views(db_path: str, scan_id: int, version: str, config_json: str) 
         takeout_by_path = {row["path"]: row for row in [*takeout_a, *takeout_b]}
         duplicate_groups = duplicate_groups_for_table(cache.duplicate_group_rows(scan_id, 500))
         return {
+            "duplicate_stats": cache.duplicate_stats(scan_id),
             "drive_summary": add_size_text(cache.drive_summary_rows(scan_id)),
             "extension_summary": add_size_text(cache.extension_summary_rows(scan_id)),
             "duplicate_rows": annotate_rows(cache, scan_id, cache.duplicate_file_rows(scan_id, limit=500), config),
@@ -1480,12 +1481,13 @@ def main() -> None:
             st.warning("Latest result is incomplete. Run recovery or a new validation scan before storage decisions.")
         else:
             st.caption(f"Source freshness: {freshness}. {freshness_note}")
-        section_label("Storage Summary")
-        render_cards(scan_metrics)
-
         version = scan_version(scan_metrics)
         config_json = json.dumps(config, sort_keys=True, default=str)
         views = load_scan_views(config["database_path"], scan_id, version, config_json)
+        # Older scan summaries counted drive aliases as separate files.
+        scan_metrics.update(views["duplicate_stats"])
+        section_label("Storage Summary")
+        render_cards(scan_metrics)
         drive_summary = views["drive_summary"]
         drive_capacity = available_drive_rows(config, drive_summary)
         diagnostics, recent_errors = diagnostics_rows(config, cache, scan_id, drive_capacity, status)

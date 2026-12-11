@@ -34,10 +34,8 @@ def path_uri(value: str | None) -> str:
 
 
 def physical_file_key(row: dict[str, Any]) -> str:
-    hardlink_key = str(row.get("hardlink_key") or "")
-    if hardlink_key:
-        return f"{row.get('drive', '')}:{hardlink_key}"
-    return str(row.get("path") or id(row))
+    # The hard-link key already contains the device. Drive labels can be aliases.
+    return str(row.get("hardlink_key") or row.get("file_identity") or row.get("path") or id(row))
 
 
 def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -47,31 +45,25 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
     large_bytes = int(float(config.get("large_file_threshold_mb", 500)) * 1024 * 1024)
     edit_exts = set(config.get("possible_old_editing_extensions", []))
 
-    hash_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    hash_groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    backup_copies: dict[tuple[str, int], set[str]] = defaultdict(set)
     size_groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
     name_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         size_groups[int(row.get("size") or 0)].append(row)
         name_groups[str(row.get("filename") or "").casefold()].append(row)
         if row.get("full_hash"):
-            hash_groups[row["full_hash"]].append(row)
+            key = (row["full_hash"], int(row.get("size") or 0))
+            hash_groups[key].append(row)
+            if row.get("drive") == backup_drive:
+                backup_copies[key].add(physical_file_key(row))
 
     duplicate_hashes = {
         key
         for key, members in hash_groups.items()
         if len({physical_file_key(member) for member in members}) > 1
     }
-    backup_hashes = {
-        row["full_hash"]
-        for row in rows
-        if row.get("drive") == backup_drive and row.get("full_hash")
-    }
-    duplicate_hashes_with_b = {
-        full_hash
-        for full_hash, members in hash_groups.items()
-        if full_hash in duplicate_hashes and any(member.get("drive") == backup_drive for member in members)
-    }
-    duplicate_hashes_without_b = duplicate_hashes - duplicate_hashes_with_b
+    duplicate_hashes_without_b = duplicate_hashes - backup_copies.keys()
 
     same_size_different_content_sizes = {
         size
@@ -88,16 +80,16 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
     duplicate_review_bytes = 0
     duplicate_involved_bytes = 0
     biggest_group = 0
-    group_ids: dict[str, int] = {}
+    group_ids: dict[tuple[str, int], int] = {}
     duplicate_order = sorted(
         duplicate_hashes,
         key=lambda item: int(hash_groups[item][0].get("size") or 0)
         * (len({physical_file_key(member) for member in hash_groups[item]}) - 1),
         reverse=True,
     )
-    for idx, full_hash in enumerate(duplicate_order, start=1):
-        group_ids[full_hash] = idx
-        members = hash_groups[full_hash]
+    for idx, key in enumerate(duplicate_order, start=1):
+        group_ids[key] = idx
+        members = hash_groups[key]
         physical_count = len({physical_file_key(member) for member in members})
         size = int(members[0].get("size") or 0)
         involved = size * physical_count
@@ -110,13 +102,17 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
         item = dict(row)
         size = int(item.get("size") or 0)
         full_hash = item.get("full_hash")
-        members = hash_groups.get(full_hash, []) if full_hash else []
+        key = (full_hash, size)
+        members = hash_groups.get(key, []) if full_hash else []
         member_drives = sorted({member.get("drive", "") for member in members})
         modified_dt = parse_dt(str(item.get("modified_at") or ""))
         age_days = (now - modified_dt).days if modified_dt else 0
-        exact_duplicate_exists_on_b = bool(full_hash and full_hash in backup_hashes and item.get("drive") != backup_drive)
-        is_duplicate = bool(full_hash and full_hash in duplicate_hashes)
-        duplicate_only_outside_b = bool(full_hash and full_hash in duplicate_hashes_without_b)
+        copies = backup_copies.get(key)
+        exact_duplicate_exists_on_b = bool(
+            copies and item.get("drive") != backup_drive and (len(copies) > 1 or physical_file_key(row) not in copies)
+        )
+        is_duplicate = key in duplicate_hashes
+        duplicate_only_outside_b = key in duplicate_hashes_without_b
         same_filename_different_content = (
             str(item.get("filename") or "").casefold() in same_filename_different_content_names
         )
@@ -154,7 +150,7 @@ def enrich_files(rows: list[dict[str, Any]], config: dict[str, Any]) -> tuple[li
 
         item.update(
             {
-                "group_id": group_ids.get(full_hash, ""),
+                "group_id": group_ids.get(key, ""),
                 "size_human": human_bytes(size),
                 "size_mb": round(size / 1024 / 1024, 3),
                 "age_days": age_days,

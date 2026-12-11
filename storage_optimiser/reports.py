@@ -1,5 +1,9 @@
 import csv
+import os
+import stat
+import tempfile
 from collections.abc import Iterable
+from contextlib import ExitStack, closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,7 +25,6 @@ from .analysis import (
 )
 from .cache import StorageCache
 from .config import load_config
-from .paths import ensure_app_dirs
 from .recovery import scan_freshness
 
 
@@ -93,8 +96,7 @@ def collect_report_data(
     config_path: str | Path | None = None,
     scan_id: int | None = None,
 ) -> dict[str, Any]:
-    config = load_config(config_path)
-    ensure_app_dirs(config)
+    config = load_config(config_path, prepare_test_data=False)
     max_rows = min(200_000, max(1, int(config.get("report_max_rows_per_sheet", 200000))))
     cache = StorageCache(config["database_path"])
     try:
@@ -105,6 +107,8 @@ def collect_report_data(
         scan = cache.scan_row(scan_id)
         if scan is None:
             raise RuntimeError(f"Scan {scan_id} not found.")
+        # Recalculate historical summaries without modifying the saved scan.
+        scan.update(cache.duplicate_stats(scan_id))
         rows = cache.file_rows_filtered(scan_id, limit=max_rows)
         total_rows = cache.file_rows_count(scan_id)
         errors = cache.error_rows(scan_id, limit=max_rows)
@@ -177,6 +181,51 @@ def collect_report_data(
             "Scan Errors": errors,
         },
     }
+
+
+def _destinations(path: Path, automatic: bool) -> Iterable[Path]:
+    yield path
+    if automatic:
+        number = 2
+        while True:
+            yield path.with_name(f"{path.stem}_{number}{path.suffix}")
+            number += 1
+
+
+def _publish_file(staged: Path, path: Path, automatic: bool = False) -> Path:
+    """Publish a finished file without replacing an existing name, even in a race."""
+    for candidate in _destinations(path, automatic):
+        try:
+            if os.name == "nt":
+                # Windows rename refuses existing names and works on exFAT.
+                staged.rename(candidate)
+            else:
+                # POSIX rename would overwrite the destination. Link on the
+                # same filesystem and let the staging context remove its copy.
+                os.link(staged, candidate)
+            return candidate
+        except FileExistsError:
+            if not automatic:
+                raise
+    raise FileExistsError(path)
+
+
+def _csv_directory(path: Path, automatic: bool) -> Path:
+    for candidate in _destinations(path, automatic):
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            if automatic:
+                continue
+            info = candidate.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or any(candidate.iterdir())
+            ):
+                raise FileExistsError(f"Choose a new or empty CSV output directory. Found {candidate}.")
+        return candidate
+    raise FileExistsError(path)
 
 
 def export_excel_report(
@@ -322,14 +371,17 @@ def export_excel_report(
     )
 
     report_dir = Path(config["report_dir"])
-    report_dir.mkdir(parents=True, exist_ok=True)
     if output_path is None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output = report_dir / f"storage_report_scan_{scan_id}_{stamp}.xlsx"
     else:
         output = Path(output_path)
-    wb.save(output)
-    return output
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".storage-export-") as folder:
+        staged = Path(folder) / "report.xlsx"
+        with staged.open("xb") as handle:
+            wb.save(handle)
+        return _publish_file(staged, output, automatic=output_path is None)
 
 
 def export_csv_report(
@@ -338,9 +390,8 @@ def export_csv_report(
     scan_id: int | None = None,
     include_all_files: bool = False,
 ) -> Path:
-    config = load_config(config_path)
-    cache = StorageCache(config["database_path"])
-    try:
+    config = load_config(config_path, prepare_test_data=False)
+    with closing(StorageCache(config["database_path"])) as cache, ExitStack() as staging:
         scan_id = scan_id or cache.latest_scan_id()
         if scan_id is None:
             raise RuntimeError("No scan found.")
@@ -349,8 +400,9 @@ def export_csv_report(
             raise RuntimeError(f"Scan {scan_id} not found.")
         report_dir = Path(config["report_dir"])
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output = Path(output_dir) if output_dir else report_dir / f"storage_report_scan_{scan_id}_{stamp}_csv"
-        output.mkdir(parents=True, exist_ok=True)
+        destination = Path(output_dir) if output_dir else report_dir / f"storage_report_scan_{scan_id}_{stamp}_csv"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        output = Path(staging.enter_context(tempfile.TemporaryDirectory(dir=destination.parent, prefix=".storage-export-")))
 
         metrics = basic_scan_metrics(scan, config, cache, scan_id)
         summary_rows = summary_rows_for(scan, metrics, cache.error_count(scan_id), config)
@@ -361,64 +413,12 @@ def export_csv_report(
         )
         write_csv(
             output / "duplicate_groups.csv",
-            cache.iter_query_rows(
-                """
-                SELECT full_hash,
-                       MIN(filename) AS sample_filename,
-                       MIN(size) AS file_size_bytes,
-                       COUNT(*) AS path_count,
-                       COUNT(DISTINCT CASE
-                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                           THEN drive || ':' || hardlink_key
-                           ELSE path
-                       END) AS file_count,
-                       (COUNT(DISTINCT CASE
-                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                           THEN drive || ':' || hardlink_key
-                           ELSE path
-                       END) - 1) * MIN(size) AS wasted_bytes,
-                       COUNT(DISTINCT CASE
-                           WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                           THEN drive || ':' || hardlink_key
-                           ELSE path
-                       END) * MIN(size) AS involved_bytes,
-                       GROUP_CONCAT(DISTINCT drive) AS drives
-                FROM scan_files
-                WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
-                GROUP BY full_hash, size
-                HAVING COUNT(DISTINCT CASE
-                    WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                    THEN drive || ':' || hardlink_key
-                    ELSE path
-                END) > 1
-                ORDER BY wasted_bytes DESC
-                """,
-                (scan_id,),
-            ),
+            cache.iter_duplicate_groups(scan_id),
             ["full_hash", "sample_filename", "file_size_bytes", "file_count", "path_count", "wasted_bytes", "involved_bytes", "drives"],
         )
         write_csv(
             output / "duplicate_files.csv",
-            cache.iter_query_rows(
-                """
-                SELECT f.*
-                FROM scan_files f
-                JOIN (
-                    SELECT full_hash, size
-                    FROM scan_files
-                    WHERE last_seen_scan_id = ? AND full_hash IS NOT NULL
-                    GROUP BY full_hash, size
-                    HAVING COUNT(DISTINCT CASE
-                        WHEN hardlink_key IS NOT NULL AND hardlink_key != ''
-                        THEN drive || ':' || hardlink_key
-                        ELSE path
-                    END) > 1
-                ) candidates ON candidates.full_hash = f.full_hash AND candidates.size = f.size
-                WHERE f.last_seen_scan_id = ?
-                ORDER BY f.path
-                """,
-                (scan_id, scan_id),
-            ),
+            cache.iter_duplicate_files(scan_id),
             ["path", "folder", "drive", "filename", "extension", "size", "modified_at", "partial_hash", "full_hash"],
         )
         write_csv(
@@ -448,45 +448,20 @@ def export_csv_report(
             )
         write_csv(
             output / "portable_already_backed_up.csv",
-            cache.iter_query_rows(
-                """
-                SELECT p.*
-                FROM scan_files p
-                WHERE p.last_seen_scan_id = ? AND p.drive = ? AND p.full_hash IS NOT NULL
-                  AND EXISTS (
-                      SELECT 1 FROM scan_files b
-                      WHERE b.last_seen_scan_id = p.last_seen_scan_id
-                        AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
-                  )
-                ORDER BY p.size DESC, p.path
-                """,
-                (scan_id, config["portable_drive"], config["backup_drive"]),
-            ),
+            cache.iter_portable_files(scan_id, config["portable_drive"], config["backup_drive"], backed_up=True),
             ["path", "folder", "drive", "filename", "extension", "size", "modified_at", "partial_hash", "full_hash"],
         )
         write_csv(
             output / "portable_not_found_on_backup.csv",
-            cache.iter_query_rows(
-                """
-                SELECT p.*
-                FROM scan_files p
-                WHERE p.last_seen_scan_id = ? AND p.drive = ?
-                  AND (
-                      p.full_hash IS NULL OR NOT EXISTS (
-                          SELECT 1 FROM scan_files b
-                          WHERE b.last_seen_scan_id = p.last_seen_scan_id
-                            AND b.drive = ? AND b.full_hash = p.full_hash AND b.size = p.size
-                      )
-                  )
-                ORDER BY p.size DESC, p.path
-                """,
-                (scan_id, config["portable_drive"], config["backup_drive"]),
-            ),
+            cache.iter_portable_files(scan_id, config["portable_drive"], config["backup_drive"], backed_up=False),
             ["path", "folder", "drive", "filename", "extension", "size", "modified_at", "partial_hash", "full_hash"],
         )
-        return output
-    finally:
-        cache.close()
+        # Reserve a separate directory for each report. Publish the summary
+        # last so a failed transfer cannot present an incomplete set as ready.
+        result = _csv_directory(destination, automatic=not output_dir)
+        for table in sorted(output.iterdir(), key=lambda item: item.name == "summary.csv"):
+            _publish_file(table, result / table.name)
+        return result
 
 
 def basic_scan_metrics(
@@ -498,6 +473,7 @@ def basic_scan_metrics(
     on_backup = 0
     not_on_backup = 0
     if cache is not None and scan_id is not None:
+        scan = {**scan, **cache.duplicate_stats(scan_id)}
         on_backup, not_on_backup = cache.portable_backup_counts(
             scan_id,
             str(config.get("portable_drive", "P")),
@@ -523,28 +499,30 @@ def export_scan_errors_csv(
     output_path: str | Path | None = None,
     scan_id: int | None = None,
 ) -> Path:
-    config = load_config(config_path)
+    config = load_config(config_path, prepare_test_data=False)
     cache = StorageCache(config["database_path"])
     try:
         scan_id = scan_id or cache.latest_scan_id()
         if scan_id is None:
             raise RuntimeError("No scan found.")
         report_dir = Path(config["report_dir"])
-        report_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output = Path(output_path) if output_path else report_dir / f"scan_errors_{scan_id}_{stamp}.csv"
-        write_csv(
-            output,
-            cache.iter_error_rows(scan_id),
-            ["path", "phase", "severity", "error_type", "error_message", "created_at"],
-        )
-        return output
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".storage-export-") as folder:
+            staged = Path(folder) / "scan_errors.csv"
+            write_csv(
+                staged,
+                cache.iter_error_rows(scan_id),
+                ["path", "phase", "severity", "error_type", "error_message", "created_at"],
+            )
+            return _publish_file(staged, output, automatic=not output_path)
     finally:
         cache.close()
 
 
 def write_csv(path: Path, rows: Iterable[dict[str, Any]], columns: list[str]) -> None:
-    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+    with path.open("x", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(spreadsheet_safe_row(row) for row in rows)

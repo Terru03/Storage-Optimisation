@@ -322,6 +322,7 @@ class StorageScanner:
         self.inflight_lock = threading.Lock()
         self.active_files: dict[str, str] = {}
         self.live_hash_counts: dict[tuple[int, str], int] = {}
+        self.live_hardlinks: set[str] = set()
         self.last_stop_check_monotonic = 0.0
 
     def scan(
@@ -482,6 +483,7 @@ class StorageScanner:
         self.inflight_bytes = 0
         self.active_files = {}
         self.live_hash_counts = {}
+        self.live_hardlinks.clear()
         self.last_stop_check_monotonic = 0.0
 
     def roots_for_mode(self, mode: str) -> list[str]:
@@ -757,7 +759,9 @@ class StorageScanner:
             if digest and digest != record.full_hash:
                 self.cache.update_hashes(scan_id, record.path, full_hash=digest)
                 self.files_hashed += 1
-            if digest:
+            if digest and record.hardlink_key not in self.live_hardlinks:
+                if record.hardlink_key:
+                    self.live_hardlinks.add(record.hardlink_key)
                 self.count_live_duplicate(record.size, digest)
 
         self.run_hash_jobs(
