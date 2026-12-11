@@ -15,7 +15,7 @@ from .config import load_config
 from .reports import export_csv_report, export_excel_report
 from .preflight import format_preflight, run_preflight
 from .scanner import StorageScanner, format_bytes
-from .scan_control import mark_scan_done, scan_status
+from .scan_control import clear_stop_request, mark_scan_done, scan_status
 
 
 def main() -> None:
@@ -37,6 +37,7 @@ def main() -> None:
         help="Explicit scan root. Repeat for each selected root.",
     )
     scan_parser.add_argument("--report", action="store_true", help="Export Excel after scan")
+    scan_parser.add_argument("--background-worker", action="store_true", help=argparse.SUPPRESS)
     scan_parser.add_argument(
         "--recovery",
         choices=["auto", "resume", "restart"],
@@ -151,9 +152,9 @@ def main() -> None:
             # Background worker: stderr goes to the scan log, so a hard crash leaves a trace.
             faulthandler.enable()
             print(f"[{datetime.now().isoformat(timespec='seconds')}] Scan worker started, pid {os.getpid()}", flush=True)
-        stop_file = Path(config["stop_request_path"])
-        if stop_file.exists():
-            stop_file.unlink()
+        # The dashboard cleared the old marker before launch. A new one belongs to this worker.
+        if not args.background_worker and not clear_stop_request(config):
+            scan_parser.error(f"Could not safely clear the stop request at {config['stop_request_path']}. Check the configured path.")
         cache = StorageCache(config["database_path"])
         try:
             scanner = StorageScanner(config, cache, progress_callback=print_progress)
